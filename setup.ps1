@@ -17,23 +17,6 @@ if ($LASTEXITCODE -ne 0) { throw 'PyTorch installation failed' }
 & $python -m pip check
 if ($LASTEXITCODE -ne 0) { throw 'Dependency check failed' }
 
-# The qwen-tts package imports the SoX Python wrapper on Windows.
-$sox = Join-Path $venv 'sox-14.4.2\sox.exe'
-if (-not (Test-Path -LiteralPath $sox)) {
-    $zip = Join-Path $venv 'sox-14.4.2.zip'
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri 'https://sourceforge.net/projects/sox/files/sox/14.4.2/sox-14.4.2-win32.zip/download' -OutFile $zip
-        if ((Get-FileHash $zip).Hash -ne '8072cc147cf1a3b3713b8b97d6844bb9389e211ab9e1101e432193fad6ae6662') {
-            throw 'Unexpected SoX archive checksum'
-        }
-        Expand-Archive -LiteralPath $zip -DestinationPath $venv -Force
-    } finally {
-        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
-    }
-}
-& $sox --version
-if ($LASTEXITCODE -ne 0) { throw 'SoX verification failed' }
-
 $check = @"
 import sys
 import torch
@@ -50,3 +33,32 @@ print('CUDA matrix multiplication OK')
 "@
 & $python -c $check
 if ($LASTEXITCODE -ne 0) { throw 'CUDA verification failed' }
+
+# Provision the offline French voice and the fallback translator once.
+$models = Join-Path $PSScriptRoot 'models\Kokoro-82M'
+New-Item -ItemType Directory -Force -Path $models | Out-Null
+$assets = @{
+    'kokoro-v1.0.onnx' = '7D5DF8ECF7D4B1878015A32686053FD0EEBE2BC377234608764CC0EF3636A6C5'
+    'voices-v1.0.bin' = 'BCA610B8308E8D99F32E6FE4197E7EC01679264EFED0CAC9140FE9C29F1FBF7D'
+}
+foreach ($name in $assets.Keys) {
+    $file = Join-Path $models $name
+    if (!(Test-Path -LiteralPath $file) -or (Get-FileHash $file).Hash -ne $assets[$name]) {
+        $url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$name"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
+        if ((Get-FileHash $file).Hash -ne $assets[$name]) { throw "Invalid checksum for $name" }
+    }
+}
+$argos = @"
+from argostranslate import package
+
+def english_french(pkg):
+    return pkg.from_code == 'en' and pkg.to_code == 'fr'
+
+if not any(map(english_french, package.get_installed_packages())):
+    package.update_package_index()
+    model = next(filter(english_french, package.get_available_packages()))
+    package.install_from_path(model.download())
+"@
+& $python -c $argos
+if ($LASTEXITCODE -ne 0) { throw 'Argos EN to FR installation failed' }

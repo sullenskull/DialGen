@@ -1,6 +1,9 @@
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.11.0+cu128
-torchaudio==2.11.0+cu128
 numpy==2.2.6
 faster-whisper==1.2.1
-qwen-tts==0.1.1
+argostranslate==1.11.0
+kokoro-onnx==0.6.1
+edge-tts==7.4.2
+soundfile==0.13.1
+phonemizer==3.6.0

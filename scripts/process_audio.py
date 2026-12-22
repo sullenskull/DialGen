@@ -1,9 +1,11 @@
-"""Local English audio to French voice clone. Run with the DialGen venv."""
+"""Batch EN → FR dubbing. Only the optional Edge engine sends text online."""
 import argparse
+import asyncio
+from collections import Counter
+from functools import cache
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -13,142 +15,208 @@ import numpy as np
 import soundfile as sf
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "output"
+OUT = ROOT / "output" / "temp"
 MODELS = ROOT / "models"
-WHISPER = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
-TTS = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-VENV = Path(sys.prefix)
-os.environ["PATH"] = os.pathsep.join(map(str, [
-    VENV / "sox-14.4.2", VENV / "Lib/site-packages/torch/lib", os.environ["PATH"]
-]))
+FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
+VOICES = {
+    "kokoro": ("ff_siwis",),
+    "edge": ("fr-FR-VivienneMultilingualNeural", "fr-FR-DeniseNeural"),
+}
+PROMPT = (
+    "Traduis le sens de ce discours anglais en un français de France oral, naturel, "
+    "fluide et percutant, sans anglicismes. Reste strictement fidèle à chaque phrase. "
+    "Conserve tous les détails et les pronoms : I = je, we = nous, you = vous. "
+    "Ne transforme jamais un témoignage personnel en argument commercial. "
+    "N'ajoute rien. Reformule librement la syntaxe : coupe les longues phrases, "
+    "évite les suites de participes présents, les mots anglais et les calques. "
+    "Emploie plusieurs phrases simples, spontanées, comme dans une conversation. "
+    "Exprime les idées implicites en contexte plutôt que de traduire mot à mot. "
+    "Garde les noms propres. Renvoie uniquement le discours traduit."
+)
+# CTranslate2 needs the cuBLAS and cuDNN DLLs shipped with the CUDA torch wheel.
+if os.name == "nt":
+    dlls = Path(sys.prefix) / "Lib/site-packages/torch/lib"
+    os.environ["PATH"] = str(dlls) + os.pathsep + os.environ["PATH"]
 
 
-def weights(repo):
-    folder = MODELS / repo.split("/")[-1]
-    return str(folder) if folder.is_dir() else repo
-
-
-def detect_source():
-    candidates = [p for p in (ROOT / "input").iterdir()
-                  if p.is_file() and p.suffix.lower() in
-                  {".mp3", ".mp4", ".mov", ".wav", ".m4a", ".webm", ".mkv", ".aac", ".flac", ".ogg"}]
-    if len(candidates) != 1:
-        raise SystemExit("Specify one audio/video path or place one source in input/.")
-    return candidates[0]
-
-
-def extract(source, work):
+def convert(source, dest, *options):
     subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(source),
-        "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "256k", str(work / "source.mp3"),
-        "-map", "0:a:0", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
-        str(work / "source.wav")
+        "-map", "0:a:0", "-map_metadata", "-1", *options, str(dest)
     ], check=True)
 
 
-def transcribe(work, terms):
+def extract(source, work):
+    container = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=format_name",
+        "-of", "csv=p=0", str(source)
+    ], text=True).strip()
+    print(f"Container: {container}")
+    if container not in {"mp3", "wav"}:
+        mp3 = work / "source.mp3"
+        convert(source, mp3, "-c:a", "libmp3lame", "-b:a", "192k")
+        print("MP3: 192 kb/s")
+        source = mp3
+    wav = work / "source.wav"
+    convert(source, wav, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
+    print("WAV: 24000 Hz mono")
+    return wav
+
+
+@cache
+def whisper():
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(weights(WHISPER), device="cuda", compute_type="float16")
-    segments, _ = model.transcribe(str(work / "source.wav"), language="en", word_timestamps=True)
-    words = [word for segment in segments for word in segment.words]
-    if not words:
-        raise ValueError("No speech detected")
+    folder = MODELS / "faster-whisper-large-v3-turbo"
+    return WhisperModel(str(folder) if folder.is_dir() else "large-v3-turbo",
+                        device="cuda", compute_type="float16")
 
-    def corrected(items):
-        text = "".join(w.word for w in items).strip()
-        for old, new in terms:
-            text = re.sub(r"\b" + re.escape(old) + r"\b", lambda _: new, text)
-        return text
 
-    samples, sr = sf.read(work / "source.wav", dtype="float32")
-    # Prefer a complete sentence with reliable words and no long internal pauses.
-    choices = []
-    for i, first in enumerate(words):
-        start = max(0, first.start - 0.1)
-        for j in range(i, len(words)):
-            end = min(len(samples) / sr, words[j].end + 0.12)
-            if end - start > 10:
-                break
-            if end - start < 5:
-                continue
-            group = words[i:j+1]
-            score = sum(w.probability for w in group) / len(group)
-            score += int(i == 0 or words[i-1].word.endswith((".", "!", "?")))
-            score += int(words[j].word.endswith((".", "!", "?")))
-            score -= max((b.start - a.end for a, b in zip(group, group[1:])), default=0)
-            choices.append((score, start, end, corrected(group)))
-    if not choices:
-        raise ValueError("Need at least five seconds of speech")
-    _, start, end, prompt = max(choices)
-    clip = samples[round(start * sr):round(end * sr)]
-    sf.write(work / "voice_sample.wav", clip, sr)
-    print(f"Reference {start:.2f}-{end:.2f}s: {prompt}")
-    return corrected(words), prompt
+def transcribe(wav):
+    segments, _ = whisper().transcribe(str(wav), language="en")
+    text = " ".join(s.text.strip() for s in segments).strip()
+    if not text:
+        raise ValueError("No English speech detected")
+    return text
+
+
+def ollama(path, data=None):
+    body = json.dumps(data).encode() if data is not None else None
+    request = Request("http://127.0.0.1:11434/api/" + path, body,
+                      {"Content-Type": "application/json"})
+    with urlopen(request, timeout=600 if body else 4) as response:
+        return json.load(response)
 
 
 def translate(english):
-    instruction = (
-        "Translate this English speech into natural spoken French for dubbing. "
-        "Preserve every idea, first-person perspective, proper names and brands. "
-        "Use vous for the audience. Keep it concise and idiomatic. Keep the meaning of each sentence exactly. Return only the French speech."
-    )
-    body = {"model": "qwen3.8:27b", "think": False, "stream": False, "keep_alive": 0,
-            "options": {"temperature": 0},
-            "messages": [{"role": "system", "content": instruction},
-                         {"role": "user", "content": english}]}
-    request = Request("http://127.0.0.1:11434/api/chat", json.dumps(body).encode(),
-                      {"Content-Type": "application/json"})
-    with urlopen(request, timeout=240) as response:
-        result = json.load(response)
-    french = result["message"]["content"].strip()
-    if not french or result.get("done_reason") == "length" or french == english:
-        raise ValueError("Invalid or incomplete translation")
-    return french
+    try:
+        names = {m["name"] for m in ollama("tags")["models"] if not m.get("remote_host")}
+        model = next((name for prefix in ("qwen3.8:", "qwen2.5:", "llama3", "qwen3:")
+                      for name in sorted(names) if name.startswith(prefix) and "cloud" not in name), None)
+        if not model:
+            raise ValueError("No compatible local Ollama model")
+        print("Ollama:", model)
+        messages = [{"role": "system", "content": PROMPT}]
+        review = (
+            "Relis ta traduction en la comparant à l'anglais phrase par phrase. "
+            "Corrige les contresens, les omissions et la grammaire. Remplace les "
+            "traductions littérales maladroites par ce que dirait une personne "
+            "francophone dans cette situation. Vérifie le sens précis des verbes, "
+            "des négations et des expressions en contexte. Évite les répétitions. "
+            "Remplace tous les anglicismes sauf les noms propres : look devient "
+            "tenue, shopping devient achats, planning devient programme. "
+            "Privilégie le français parlé : par exemple, « Quand je manque "
+            "d'inspiration » plutôt que « Quand je suis bloqué » pour un choix créatif. "
+            "Utilise des questions indirectes naturelles, sans calquer l'anglais. "
+            "Renvoie uniquement la version française finale prête à être lue."
+        )
+        for instruction in (english, review):
+            messages.append({"role": "user", "content": instruction})
+            result = ollama("chat", {
+                "model": model, "stream": False, "think": False,
+                "options": {"temperature": 0, "num_ctx": max(4096, 2 * len(english))},
+                "messages": messages,
+            })
+            french = result["message"]["content"].strip()
+            if not french or french == english or result.get("done_reason") == "length":
+                raise ValueError("Incomplete Ollama translation")
+            messages.append({"role": "assistant", "content": french})
+        return french
+    except (OSError, KeyError, ValueError) as error:
+        print(f"Ollama: {error}. Using Argos EN → FR.", file=sys.stderr)
+        from argostranslate import translate as argos
+
+        return argos.translate(english, "en", "fr").strip()
 
 
-def synthesize(work, prompt, french):
-    import torch
-    from qwen_tts import Qwen3TTSModel
+@cache
+def kokoro():
+    from kokoro_onnx import Kokoro
 
-    torch.manual_seed(42)
-    model = Qwen3TTSModel.from_pretrained(
-        weights(TTS), device_map="cuda:0", dtype=torch.bfloat16, attn_implementation="sdpa"
-    )
-    audio, sr = sf.read(work / "voice_sample.wav", dtype="float32")
-    waves, rate = model.generate_voice_clone(
-        text=french, language="French", ref_audio=(audio, sr), ref_text=prompt,
-        non_streaming_mode=True, temperature=0.7
-    )
-    wave = np.asarray(waves[0])
-    if wave.ndim != 1 or rate != 24000 or not np.isfinite(wave).all() or np.max(abs(wave)) < 0.01:
-        raise ValueError("Invalid synthesized speech")
-    wave = wave * (0.95 / np.max(abs(wave)))
-    sf.write(work / "translated_speech_fr.wav", wave, rate, subtype="PCM_16")
-    print(f"FR audio: {len(wave)} samples, {rate} Hz, {len(wave)/rate:.6f} s")
+    folder = MODELS / "Kokoro-82M"
+    return Kokoro(str(folder / "kokoro-v1.0.onnx"), str(folder / "voices-v1.0.bin"))
+
+
+def synthesize(text, engine, voice, work):
+    if not text:
+        raise ValueError("Empty translation")
+    dest = work / "translated_speech_fr.wav"
+    if engine == "edge":
+        import edge_tts
+
+        mp3 = work / "edge.mp3"
+        asyncio.run(edge_tts.Communicate(text, voice).save(str(mp3)))
+        convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
+        mp3.unlink()
+    else:
+        from phonemizer import phonemize
+
+        model = kokoro()  # Configures the bundled eSpeak library.
+        # Otherwise eSpeak's (en)/(fr) markers around brands are read aloud.
+        phones = phonemize(text, language="fr-fr", language_switch="remove-flags",
+                           preserve_punctuation=True, with_stress=True, strip=True)
+        samples, rate = model.create(phones, voice=voice, is_phonemes=True, speed=0.92)
+        peak = np.max(np.abs(samples))
+        if not np.isfinite(peak) or peak < 0.001:
+            raise ValueError("Invalid Kokoro audio")
+        sf.write(dest, samples / max(1, peak / 0.97), rate, subtype="PCM_16")
+    info = sf.info(dest)
+    if info.channels != 1 or info.samplerate != 24000 or not info.frames:
+        raise ValueError("Invalid French WAV")
+    print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
+
+
+def process(source, folder, engine, voice):
+    print("Source:", source)
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        work = Path(directory)
+        english = transcribe(extract(source, work))
+        print("EN:", english)
+        french = translate(english)
+        print("FR:", french)
+        synthesize(french, engine, voice, work)
+        folder.mkdir(exist_ok=True)
+        for file in work.iterdir():
+            file.replace(folder / file.name)
+        print("Output:", folder / "translated_speech_fr.wav")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", nargs="?", type=Path)
-    parser.add_argument("--term", nargs=2, action="append", default=[], metavar=("HEARD", "SPELLING"))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--input", type=Path)
+    group.add_argument("--input-dir", type=Path)
+    parser.add_argument("--source-lang", choices=["en"], default="en")
+    parser.add_argument("--target-lang", choices=["fr"], default="fr")
+    parser.add_argument("--tts-engine", choices=VOICES, default="kokoro")
+    parser.add_argument("--voice", choices=sum(VOICES.values(), ()))
     args = parser.parse_args()
-    source = args.source or detect_source()
-    print("Source:", source)
-    target = OUT / "temp"
-    target.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUT) as directory:
-        work = Path(directory)
-        extract(source, work)
-        english, prompt = transcribe(work, args.term)
-        print("EN:", english)
-        french = translate(english)
-        print("FR:", french)
-        synthesize(work, prompt, french)
-        (work / "source.mp3").replace(OUT / (source.stem + ".mp3"))
-        for name in ("voice_sample.wav", "translated_speech_fr.wav"):
-            (work / name).replace(target / name)
+    voices = VOICES[args.tts_engine]
+    voice = args.voice or voices[0]
+    if voice not in voices:
+        parser.error(f"{args.tts_engine} supports {voices}")
+    if args.input_dir and not args.input_dir.is_dir():
+        parser.error("Input directory does not exist")
+    paths = [args.input] if args.input else sorted(args.input_dir.iterdir())
+    sources = [p for p in paths if p.is_file() and p.suffix.lower() in FORMATS]
+    if not sources:
+        parser.error("No supported files")
+    counts = Counter(p.stem.casefold() for p in sources)
+    OUT.mkdir(parents=True, exist_ok=True)
+    failures = 0
+    for source in sources:
+        name = source.name if counts[source.stem.casefold()] > 1 else source.stem
+        try:
+            process(source, OUT / name, args.tts_engine, voice)
+        except Exception as error:
+            print(f"{source}: {type(error).__name__}: {error}", file=sys.stderr)
+            failures += 1
+    print(f"{len(sources) - failures}/{len(sources)} OK")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
-    main()
+    # Redirected Windows batch logs otherwise default to the ANSI code page.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", line_buffering=True)
+    sys.exit(main())
