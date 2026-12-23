@@ -208,7 +208,9 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in venv_tts")
     print(torch.cuda.get_device_name(), args.voice, args.style, flush=True)
-    samples, sr = sf.read(ref, dtype="float32", always_2d=True, frames=sf.info(ref).samplerate * 25)
+    reference = sf.info(ref)
+    samples, sr = sf.read(ref, dtype="float32", always_2d=True,
+                          frames=reference.samplerate * 5)
     prompt = torch.from_numpy(samples.mean(axis=1)).unsqueeze(0)
     if prompt.numel() < sr or not torch.isfinite(prompt).all() or prompt.abs().max() < .001:
         raise ValueError("Invalid or silent reference")
@@ -221,8 +223,7 @@ def main():
         return sampler(scores / temperature, *a, top_p=top_p, **kw)
 
     engine.model.llm.sampling = sample
-    transcript = ref.with_suffix(".txt")
-    prompt_text = transcript.read_text(encoding="utf-8").strip() if transcript.exists() else ""
+    prompt_text = ""
     temperature = args.temperature
 
     def synthesize(group, temp):
@@ -240,7 +241,10 @@ def main():
             group = group.replace(" !", ".").replace("!", ".")
         # Enable text_frontend=True so French punctuation, hyphens and numbers normalize cleanly
         options = dict(speed=args.speed, text_frontend=True)
-        stream = engine.inference_zero_shot(group, prompt_text, prompt, **options)
+        if prompt_text:
+            stream = engine.inference_zero_shot(group, prompt_text, prompt, **options)
+        else:
+            stream = engine.inference_cross_lingual(group, prompt, **options)
         for result in stream:
             parts.append(result["tts_speech"].detach().float().cpu().flatten())
         if not parts or not any(p.numel() for p in parts):
