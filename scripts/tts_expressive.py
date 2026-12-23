@@ -11,7 +11,7 @@ VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
 FADE = RATE * 15 // 1000
-MAX_WORDS_PER_CHUNK = 15
+MAX_WORDS_PER_CHUNK = 16
 
 
 def _word_count(text):
