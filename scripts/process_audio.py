@@ -1,4 +1,4 @@
-"""Batch EN → FR dubbing. Local inference only."""
+"""Batch EN → FR dubbing. Kokoro is local. Edge sends French text to Microsoft."""
 import argparse
 from collections import Counter
 from functools import cache
@@ -19,6 +19,29 @@ OUT = ROOT / "output" / "temp"
 MODELS = ROOT / "models"
 FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
 AUDIO = RECIPE["audio"]
+EDGE_VOICES = (
+    "fr-FR-VivienneMultilingualNeural",
+    "fr-FR-DeniseNeural",
+    "fr-FR-EloiseNeural",
+    "fr-BE-CharlineNeural",
+    "fr-CH-ArianeNeural",
+)
+
+
+@cache
+def local_voices():
+    with np.load(MODELS / "Kokoro-82M/voices-v1.0.bin", allow_pickle=False) as bank:
+        return tuple(sorted(v for v in bank.files if v.startswith(("ff_", "fm_"))))
+
+
+def engine_for(voice):
+    if voice in EDGE_VOICES:
+        return "edge"
+    if voice in local_voices():
+        return "kokoro"
+    raise ValueError(f"Unknown French voice: {voice}")
+
+
 PROMPT = (
     "Traduis le sens de ce discours anglais en un français de France oral, naturel, "
     "fluide et percutant, sans anglicismes. Reste strictement fidèle à chaque phrase. "
@@ -137,10 +160,7 @@ def kokoro():
     return Kokoro(str(folder / "kokoro-v1.0.onnx"), str(folder / "voices-v1.0.bin"))
 
 
-def synthesize(text, voice, speed, work):
-    if not text:
-        raise ValueError("Empty translation")
-    dest = work / "translated_speech_fr.wav"
+def synthesize_kokoro(text, voice, speed, dest):
     from phonemizer import phonemize
 
     model = kokoro()  # Configures the bundled eSpeak library.
@@ -152,10 +172,27 @@ def synthesize(text, voice, speed, work):
     if not np.isfinite(peak) or peak < 0.001:
         raise ValueError("Invalid Kokoro audio")
     sf.write(dest, samples / max(1, peak / 0.97), rate, subtype="PCM_16")
+
+
+def synthesize(text, voice, speed, work):
+    if not text.strip():
+        raise ValueError("Empty translation")
+    dest = work / "translated_speech_fr.wav"
+    engine = engine_for(voice)
+    if engine == "edge":
+        import edge_tts
+
+        rate = f"{round((speed - 1) * 100):+d}%"
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            mp3 = Path(tmp) / "edge.mp3"
+            edge_tts.Communicate(text, voice, rate=rate).save_sync(str(mp3))
+            convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
+    else:
+        synthesize_kokoro(text, voice, speed, dest)
     info = sf.info(dest)
     if info.channels != 1 or info.samplerate != 24000 or not info.frames:
         raise ValueError("Invalid French WAV")
-    print(f"kokoro / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
+    print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
 
 
 def process(source, folder, voice, speed):
@@ -180,14 +217,18 @@ def main():
     group.add_argument("--input-dir", type=Path)
     parser.add_argument("--source-lang", choices=["en"], default="en")
     parser.add_argument("--target-lang", choices=["fr"], default="fr")
-    parser.add_argument("--tts-engine", choices=["kokoro"], default=AUDIO["tts_engine"])
-    parser.add_argument("--voice", default=AUDIO["voice"])
+    parser.add_argument("--tts-engine", choices=["kokoro", "edge"])
+    parser.add_argument("--voice", choices=local_voices() + EDGE_VOICES)
     parser.add_argument("--speech-rate", type=float, default=AUDIO["speech_rate"])
     args = parser.parse_args()
-    if args.tts_engine != "kokoro" or not 0.5 <= args.speech_rate <= 2:
-        parser.error("Use local Kokoro with a speech rate between 0.5 and 2")
-    if args.voice not in kokoro().get_voices() or not args.voice.startswith(("ff_", "fm_")):
-        parser.error("Select an installed French Kokoro voice")
+    if not 0.5 <= args.speech_rate <= 2:
+        parser.error("Use a speech rate between 0.5 and 2")
+    if not args.voice:
+        args.voice = AUDIO["voice"]
+        if args.tts_engine and args.tts_engine != engine_for(args.voice):
+            args.voice = EDGE_VOICES[0] if args.tts_engine == "edge" else "ff_siwis"
+    if args.tts_engine and args.tts_engine != engine_for(args.voice):
+        parser.error("Voice and TTS engine do not match")
     if args.input_dir and not args.input_dir.is_dir():
         parser.error("Input directory does not exist")
     paths = [args.input] if args.input else sorted(args.input_dir.iterdir())

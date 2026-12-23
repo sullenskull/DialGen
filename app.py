@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import gradio as gr
-import numpy as np
 import process_audio as audio
 from generate_video import server
 from recipe import RECIPE, EXPORT
@@ -32,8 +31,8 @@ PRESETS = [
     ("Carré · 1:1 · 1080 × 1080", "square"),
     ("Paysage · 16:9 · 1920 × 1080", "landscape"),
 ]
-with np.load(ROOT / "models/Kokoro-82M/voices-v1.0.bin", allow_pickle=False) as bank:
-    VOICES = sorted(v for v in bank.files if v.startswith(("ff_", "fm_")))
+VOICES = [(f"Kokoro · {v} (local)", v) for v in audio.local_voices()]
+VOICES += [(f"Edge · {v} (en ligne)", v) for v in audio.EDGE_VOICES]
 
 
 def workspace():
@@ -72,13 +71,13 @@ def translate(source, voice, speed, progress=gr.Progress()):
             audio.whisper.cache_clear()
     progress(0.55, desc="Traduction locale · Ollama ou Argos")
     french = audio.translate(english)
-    progress(0.85, desc="Synthèse française · Kokoro")
+    progress(0.85, desc=f"Synthèse française · {audio.engine_for(voice).title()}")
     return french, *speech(french, voice, speed)
 
 
 def save_recipe(voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
     data = json.loads(CONFIG.read_text(encoding="utf-8"))
-    data["audio"].update(tts_engine="kokoro", voice=voice, speech_rate=speed)
+    data["audio"].update(tts_engine=audio.engine_for(voice), voice=voice, speech_rate=speed)
     data["facial"].update(lip_sync_weight=lip, motion_scale=motion, text_cfg=cfg,
                           preroll_frames=round(trim * 25), positive_prompt=positive,
                           negative_prompt=negative)
@@ -206,7 +205,8 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                                 sources=["upload"], file_types=["image"], interactive=True,
                                 columns=4, rows=1, height=170, object_fit="contain", allow_preview=True)
             selected = gr.Markdown("La première photo est utilisée par défaut.")
-            voice = gr.Dropdown(VOICES, value=sound["voice"], label="Voix française · Kokoro")
+            voice = gr.Dropdown(VOICES, value=sound["voice"], label="Voix française",
+                                info="Kokoro reste local. Edge envoie le texte français à Microsoft.")
             speed = gr.Slider(0.8, 1.3, value=sound["speech_rate"], step=0.01, label="Vitesse de parole")
             translate_btn = gr.Button("1. Traduire & Générer l'Audio FR", variant="primary", elem_id="translate")
             text = gr.Textbox(label="Traduction française · modifiable", lines=5,
