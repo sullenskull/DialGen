@@ -100,8 +100,7 @@ def speech(text, voice, speed, pitch, dynamic, style, temperature, comma_pause_m
     except (ValueError, RuntimeError) as exc:
         raise gr.Error(str(exc)) from exc
     wav = folder / "translated_speech_fr.wav"
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    path = str(wav.rename(folder / f"fr_{stamp}_{folder.name}.wav"))
+    path = str(wav.rename(folder / f"fr_{uuid4().hex}.wav"))
     return path, (text.strip(), voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms, path)
 
 
@@ -473,8 +472,8 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                               placeholder="Corrigez la traduction ou saisissez directement votre texte.")
             replay = gr.Button("Régénérer l’audio · sans retraduire")
             french = gr.Audio(label="Écouter la voix française", interactive=False)
-            voice.input(lambda v: gr.update(value=None, label=f"À actualiser · {v}"),
-                        voice, french, queue=False)
+            voice.input(lambda v: (gr.update(value=None, label=f"À actualiser · {v}"), None),
+                        voice, [french, state], queue=False)
         with gr.Column(min_width=320, elem_classes="panel"):
             gr.Markdown("## 02 &nbsp; Réglages du portrait")
             seconds = gr.Slider(2, 60, step=1, value=EXPORT["test_seconds"], label="Durée du rendu (secondes)",
