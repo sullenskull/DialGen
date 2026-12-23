@@ -1,0 +1,42 @@
+{
+  "audio": {
+    "tts_engine": "kokoro",
+    "voice": "ff_siwis",
+    "speech_rate": 1.0
+  },
+  "facial": {
+    "motion_scale": 0.65,
+    "lip_sync_weight": 1.3,
+    "positive_prompt": "calm steady head posture, natural relaxed mouth, distinct lip closure on bilabial sounds, clear jaw and lip articulation while speaking French, subtle natural micro-expressions, direct eye contact, locked camera, photorealistic",
+    "negative_prompt": "closed eyes, puckered lips, duck face, frozen static smile, stiff jaw, excessive nodding, rapid blinking, camera shake, blur",
+    "text_cfg": 1.15,
+    "preroll_frames": 10
+  },
+  "export": {
+    "default_preset": "tiktok",
+    "presets": {
+      "tiktok": [
+        1080,
+        1920
+      ],
+      "insta": [
+        1080,
+        1350
+      ],
+      "square": [
+        1080,
+        1080
+      ],
+      "landscape": [
+        1920,
+        1080
+      ],
+      "original": null
+    },
+    "fps": 25,
+    "crf": 16,
+    "audio_bitrate": "256k",
+    "test_seconds": 6,
+    "full_audio": false
+  }
+}

@@ -1,6 +1,5 @@
-"""Batch EN → FR dubbing. Only the optional Edge engine sends text online."""
+"""Batch EN → FR dubbing. Local inference only."""
 import argparse
-import asyncio
 from collections import Counter
 from functools import cache
 import json
@@ -9,19 +8,17 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from recipe import RECIPE, ROOT, local_open
 
 import numpy as np
 import soundfile as sf
 
-ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "output" / "temp"
 MODELS = ROOT / "models"
 FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
-VOICES = {
-    "kokoro": ("ff_siwis",),
-    "edge": ("fr-FR-VivienneMultilingualNeural", "fr-FR-DeniseNeural"),
-}
+AUDIO = RECIPE["audio"]
 PROMPT = (
     "Traduis le sens de ce discours anglais en un français de France oral, naturel, "
     "fluide et percutant, sans anglicismes. Reste strictement fidèle à chaque phrase. "
@@ -41,7 +38,7 @@ if os.name == "nt":
 
 def convert(source, dest, *options):
     subprocess.run([
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(source),
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", str(source),
         "-map", "0:a:0", "-map_metadata", "-1", *options, str(dest)
     ], check=True)
 
@@ -49,7 +46,7 @@ def convert(source, dest, *options):
 def extract(source, work):
     container = subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries", "format=format_name",
-        "-of", "csv=p=0", str(source)
+        "-of", "csv=p=0", "-protocol_whitelist", "file", str(source)
     ], text=True).strip()
     print(f"Container: {container}")
     if container not in {"mp3", "wav"}:
@@ -68,7 +65,9 @@ def whisper():
     from faster_whisper import WhisperModel
 
     folder = MODELS / "faster-whisper-large-v3-turbo"
-    return WhisperModel(str(folder) if folder.is_dir() else "large-v3-turbo",
+    if not folder.is_dir():
+        raise FileNotFoundError(folder)
+    return WhisperModel(str(folder), local_files_only=True,
                         device="cuda", compute_type="float16")
 
 
@@ -84,15 +83,16 @@ def ollama(path, data=None):
     body = json.dumps(data).encode() if data is not None else None
     request = Request("http://127.0.0.1:11434/api/" + path, body,
                       {"Content-Type": "application/json"})
-    with urlopen(request, timeout=600 if body else 4) as response:
+    with local_open(request, timeout=600 if body else 4) as response:
         return json.load(response)
 
 
 def translate(english):
     try:
-        names = {m["name"] for m in ollama("tags")["models"] if not m.get("remote_host")}
+        names = {m["name"] for m in ollama("tags")["models"]
+                 if not m.get("remote_host") and not m.get("remote_model") and m.get("size", 0) > 0}
         model = next((name for prefix in ("qwen3.8:", "qwen2.5:", "llama3", "qwen3:")
-                      for name in sorted(names) if name.startswith(prefix) and "cloud" not in name), None)
+                      for name in sorted(names) if name.startswith(prefix) and "cloud" not in name.lower()), None)
         if not model:
             raise ValueError("No compatible local Ollama model")
         print("Ollama:", model)
@@ -137,36 +137,28 @@ def kokoro():
     return Kokoro(str(folder / "kokoro-v1.0.onnx"), str(folder / "voices-v1.0.bin"))
 
 
-def synthesize(text, engine, voice, work):
+def synthesize(text, voice, speed, work):
     if not text:
         raise ValueError("Empty translation")
     dest = work / "translated_speech_fr.wav"
-    if engine == "edge":
-        import edge_tts
+    from phonemizer import phonemize
 
-        mp3 = work / "edge.mp3"
-        asyncio.run(edge_tts.Communicate(text, voice).save(str(mp3)))
-        convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
-        mp3.unlink()
-    else:
-        from phonemizer import phonemize
-
-        model = kokoro()  # Configures the bundled eSpeak library.
-        # Otherwise eSpeak's (en)/(fr) markers around brands are read aloud.
-        phones = phonemize(text, language="fr-fr", language_switch="remove-flags",
-                           preserve_punctuation=True, with_stress=True, strip=True)
-        samples, rate = model.create(phones, voice=voice, is_phonemes=True, speed=0.92)
-        peak = np.max(np.abs(samples))
-        if not np.isfinite(peak) or peak < 0.001:
-            raise ValueError("Invalid Kokoro audio")
-        sf.write(dest, samples / max(1, peak / 0.97), rate, subtype="PCM_16")
+    model = kokoro()  # Configures the bundled eSpeak library.
+    # Otherwise eSpeak's (en)/(fr) markers around brands are read aloud.
+    phones = phonemize(text, language="fr-fr", language_switch="remove-flags",
+                       preserve_punctuation=True, with_stress=True, strip=True)
+    samples, rate = model.create(phones, voice=voice, is_phonemes=True, speed=speed)
+    peak = np.max(np.abs(samples))
+    if not np.isfinite(peak) or peak < 0.001:
+        raise ValueError("Invalid Kokoro audio")
+    sf.write(dest, samples / max(1, peak / 0.97), rate, subtype="PCM_16")
     info = sf.info(dest)
     if info.channels != 1 or info.samplerate != 24000 or not info.frames:
         raise ValueError("Invalid French WAV")
-    print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
+    print(f"kokoro / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
 
 
-def process(source, folder, engine, voice):
+def process(source, folder, voice, speed):
     print("Source:", source)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
@@ -174,7 +166,7 @@ def process(source, folder, engine, voice):
         print("EN:", english)
         french = translate(english)
         print("FR:", french)
-        synthesize(french, engine, voice, work)
+        synthesize(french, voice, speed, work)
         folder.mkdir(exist_ok=True)
         for file in work.iterdir():
             file.replace(folder / file.name)
@@ -188,13 +180,14 @@ def main():
     group.add_argument("--input-dir", type=Path)
     parser.add_argument("--source-lang", choices=["en"], default="en")
     parser.add_argument("--target-lang", choices=["fr"], default="fr")
-    parser.add_argument("--tts-engine", choices=VOICES, default="kokoro")
-    parser.add_argument("--voice", choices=sum(VOICES.values(), ()))
+    parser.add_argument("--tts-engine", choices=["kokoro"], default=AUDIO["tts_engine"])
+    parser.add_argument("--voice", default=AUDIO["voice"])
+    parser.add_argument("--speech-rate", type=float, default=AUDIO["speech_rate"])
     args = parser.parse_args()
-    voices = VOICES[args.tts_engine]
-    voice = args.voice or voices[0]
-    if voice not in voices:
-        parser.error(f"{args.tts_engine} supports {voices}")
+    if args.tts_engine != "kokoro" or not 0.5 <= args.speech_rate <= 2:
+        parser.error("Use local Kokoro with a speech rate between 0.5 and 2")
+    if args.voice not in kokoro().get_voices() or not args.voice.startswith(("ff_", "fm_")):
+        parser.error("Select an installed French Kokoro voice")
     if args.input_dir and not args.input_dir.is_dir():
         parser.error("Input directory does not exist")
     paths = [args.input] if args.input else sorted(args.input_dir.iterdir())
@@ -207,7 +200,7 @@ def main():
     for source in sources:
         name = source.name if counts[source.stem.casefold()] > 1 else source.stem
         try:
-            process(source, OUT / name, args.tts_engine, voice)
+            process(source, OUT / name, args.voice, args.speech_rate)
         except Exception as error:
             print(f"{source}: {type(error).__name__}: {error}", file=sys.stderr)
             failures += 1

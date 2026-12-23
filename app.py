@@ -1,0 +1,257 @@
+"""DialGen local portrait studio. Importing the module never starts a job."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+import wave
+
+os.environ.update(GRADIO_ANALYTICS_ENABLED="False", HF_HUB_OFFLINE="1",
+                  GRADIO_SERVER_NAME="127.0.0.1", GRADIO_SHARE="False",
+                  NO_PROXY="127.0.0.1,localhost", PYTHONUTF8="1")
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import gradio as gr
+import numpy as np
+import process_audio as audio
+from generate_video import server
+from recipe import RECIPE, EXPORT
+
+CONFIG = ROOT / "config/recipe.json"
+OUT = ROOT / "output"
+STUDIO = OUT / "temp" / "studio"
+COMFY_LOG = STUDIO / "comfy.log"
+PRESETS = [
+    ("TikTok / Reels / Snap · 9:16 · 1080 × 1920", "tiktok"),
+    ("Instagram Post · 4:5 · 1080 × 1350", "insta"),
+    ("Carré · 1:1 · 1080 × 1080", "square"),
+    ("Paysage · 16:9 · 1920 × 1080", "landscape"),
+]
+with np.load(ROOT / "models/Kokoro-82M/voices-v1.0.bin", allow_pickle=False) as bank:
+    VOICES = sorted(v for v in bank.files if v.startswith(("ff_", "fm_")))
+
+
+def workspace():
+    folder = STUDIO / uuid4().hex
+    folder.mkdir(parents=True)
+    return folder
+
+
+def preview(source):
+    if not source:
+        return None
+    target = workspace() / "source.mp3"
+    audio.convert(Path(source), target, "-c:a", "libmp3lame", "-b:a", "192k")
+    return str(target)
+
+
+def speech(text, voice, speed):
+    if not text or not text.strip():
+        raise gr.Error("Saisissez ou traduisez le texte français.")
+    folder = workspace()
+    audio.synthesize(text.strip(), voice, speed, folder)
+    path = str(folder / "translated_speech_fr.wav")
+    return path, (text.strip(), voice, speed, path)
+
+
+def translate(source, voice, speed, progress=gr.Progress()):
+    if not source:
+        raise gr.Error("Ajoutez une source anglaise.")
+    progress(0.05, desc="Extraction de la voix")
+    with tempfile.TemporaryDirectory(dir=ROOT / "output") as tmp:
+        wav = audio.extract(Path(source), Path(tmp))
+        progress(0.2, desc="Transcription anglaise · Whisper")
+        try:
+            english = audio.transcribe(wav)
+        finally:
+            audio.whisper.cache_clear()
+    progress(0.55, desc="Traduction locale · Ollama ou Argos")
+    french = audio.translate(english)
+    progress(0.85, desc="Synthèse française · Kokoro")
+    return french, *speech(french, voice, speed)
+
+
+def save_recipe(voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
+    data = json.loads(CONFIG.read_text(encoding="utf-8"))
+    data["audio"].update(tts_engine="kokoro", voice=voice, speech_rate=speed)
+    data["facial"].update(lip_sync_weight=lip, motion_scale=motion, text_cfg=cfg,
+                          preroll_frames=round(trim * 25), positive_prompt=positive,
+                          negative_prompt=negative)
+    data["export"].update(test_seconds=int(seconds), full_audio=full, default_preset=preset)
+    with tempfile.NamedTemporaryFile("w", dir=CONFIG.parent, encoding="utf-8", delete=False) as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    Path(f.name).replace(CONFIG)
+    return "Réglages enregistrés dans config/recipe.json. Ils seront repris au prochain démarrage."
+
+
+def cut_audio(path, seconds, full):
+    if full:
+        return Path(path)
+    dest = workspace() / "test.wav"
+    with wave.open(str(path)) as src, wave.open(str(dest), "wb") as dst:
+        dst.setparams(src.getparams())
+        dst.writeframes(src.readframes(min(src.getnframes(), int(seconds * src.getframerate()))))
+    return dest
+
+
+def run_script(name, args):
+    """Stream both CLI messages and ComfyUI's carriage-return progress lines."""
+    log = STUDIO / "job.log"
+    positions = {log: 0, COMFY_LOG: COMFY_LOG.stat().st_size if COMFY_LOG.exists() else 0}
+    command = [sys.executable, "-Bu", str(ROOT / "scripts" / name), *map(str, args)]
+    with log.open("wb") as writer, subprocess.Popen(
+        command, cwd=ROOT, stdout=writer, stderr=subprocess.STDOUT
+    ) as proc:
+        while True:
+            status = proc.poll()
+            for file, pos in positions.items():
+                if not file.exists():
+                    continue
+                with file.open("rb") as reader:
+                    reader.seek(pos)
+                    lines = reader.read().decode("utf-8", "replace").splitlines()
+                    positions[file] = reader.tell()
+                for line in lines:
+                    if re.search(r"Sampling audio indices|Saving \d+ generated|^RealESRGAN:|"
+                                 r"^InfiniteTalk:|^motion=|^PTS verified|^Video:|^Wav2Vec:|"
+                                 r"^\[ERROR\]|Error:|^face mean|^mouth mean", line):
+                        yield line.strip()
+            if status is not None:
+                if status:
+                    raise gr.Error(log.read_text(encoding="utf-8", errors="replace")[-1100:])
+                return
+            time.sleep(1)
+
+
+def render(images, index, text, state, voice, speed, seconds, full, preset, lip, motion,
+           cfg, trim, positive, negative, progress=gr.Progress()):
+    if not images:
+        raise gr.Error("Ajoutez une photo de référence.")
+    index = int(index or 0)
+    if not 0 <= index < len(images):
+        raise gr.Error("Sélectionnez une photo dans la galerie.")
+    photo = Path(images[index][0])
+    messages = [f"Portrait {index + 1} · {preset} · 25 i/s"]
+    progress(0.02, desc="Préparation de la voix")
+    if not state or state[:3] != (text.strip(), voice, speed) or not Path(state[3]).exists():
+        path, state = speech(text, voice, speed)
+        messages.append("Voix actualisée avec le texte affiché.")
+    else:
+        path = state[3]
+    wav = cut_audio(path, seconds, full)
+    frames = round(trim * 25)
+    common = ["--preset", preset, "--audio", wav, "--preroll-frames", frames]
+    generation = [*common, "--image", photo, "--motion-scale", motion,
+                  "--lip-sync-weight", lip, "--text-cfg", cfg,
+                  "--positive-prompt=" + positive, "--negative-prompt=" + negative]
+    filename = f"dialgen_{preset}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}.mp4"
+    steps = [
+        ("generate_video.py", generation, 0.1, "Cadrage et animation · InfiniteTalk"),
+        ("export_final.py", [*common, "--output-name", filename], 0.94, "Encodage et contrôle 1080p"),
+    ]
+    for script, args, fraction, label in steps:
+        progress(fraction, desc=label)
+        messages.append(label)
+        yield "\n".join(messages[-10:]), None, None, path, state
+        for line in run_script(script, args):
+            messages.append(line)
+            if line.startswith("RealESRGAN:"):
+                done, total = map(int, line.split()[-1].split("/"))
+                progress(0.76 + 0.17 * done / total, desc="Agrandissement · RealESRGAN")
+            yield "\n".join(messages[-10:]), gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    result = str(OUT / filename)
+    progress(1, desc="Export terminé")
+    yield "\n".join(messages[-9:] + [filename]), result, result, path, state
+
+
+def select_photo(evt: gr.SelectData):
+    return int(evt.index), f"Photo active · {evt.index + 1}"
+
+
+CSS = """
+.gradio-container {max-width:1680px!important;margin:auto;background:#0a0e17!important}
+body,.dark {background:#0a0e17!important;color-scheme:dark}
+#mast {padding:18px 4px 20px;border-bottom:1px solid #293345;margin-bottom:12px}
+#mast h1 {font-size:30px;font-weight:720;letter-spacing:-1px;margin:0}
+#mast span {color:#59e5c4}
+#mast small {color:#99a9c2;font-size:13px;letter-spacing:.5px}
+.panel {background:#111826;border:1px solid #293446;padding:17px;border-radius:16px}
+.panel h2 {font-size:18px!important;letter-spacing:-.3px}
+#generate, #translate {background:#59e5c4!important;color:#081b18!important;font-weight:700}
+#journal textarea {font:12px/1.6 Consolas, monospace!important;color:#9be7da}
+#screen video {object-fit:contain!important;background:#080b12}
+"""
+THEME = gr.themes.Base(primary_hue="teal", neutral_hue="slate",
+                       font=["Segoe UI", "Arial", "sans-serif"], font_mono=["Consolas", "monospace"])
+facial = RECIPE["facial"]
+sound = RECIPE["audio"]
+shared = dict(concurrency_id="pipeline", concurrency_limit=1)
+with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_width=True) as demo:
+    gr.HTML('<div id="mast"><h1>Dial<span>Gen</span> &nbsp; Studio</h1>'
+            '<small>LOCAL &nbsp; / &nbsp; ANGLAIS → FRANÇAIS &nbsp; / &nbsp; 1080p · 25 i/s</small></div>')
+    state = gr.State(None)
+    active = gr.State(0)
+    with gr.Row(equal_height=False):
+        with gr.Column(min_width=320, elem_classes="panel"):
+            gr.Markdown("## 01 &nbsp; Sources et voix")
+            source = gr.File(label="Audio ou vidéo en anglais", file_types=[".mp4", ".mp3", ".wav"])
+            original = gr.Audio(label="Écouter la source", interactive=False)
+            photos = gr.Gallery(label="Portraits · cliquez pour choisir", type="filepath",
+                                sources=["upload"], file_types=["image"], interactive=True,
+                                columns=4, rows=1, height=170, object_fit="contain", allow_preview=True)
+            selected = gr.Markdown("La première photo est utilisée par défaut.")
+            voice = gr.Dropdown(VOICES, value=sound["voice"], label="Voix française · Kokoro")
+            speed = gr.Slider(0.8, 1.3, value=sound["speech_rate"], step=0.01, label="Vitesse de parole")
+            translate_btn = gr.Button("1. Traduire & Générer l'Audio FR", variant="primary", elem_id="translate")
+            text = gr.Textbox(label="Traduction française · modifiable", lines=5,
+                              placeholder="Corrigez la traduction ou saisissez directement votre texte.")
+            replay = gr.Button("Actualiser la voix après modification")
+            french = gr.Audio(label="Écouter la voix française", interactive=False)
+        with gr.Column(min_width=320, elem_classes="panel"):
+            gr.Markdown("## 02 &nbsp; Réglages du portrait")
+            seconds = gr.Slider(2, 60, step=1, value=EXPORT["test_seconds"], label="Durée du rendu (secondes)",
+                                interactive=not EXPORT["full_audio"])
+            full = gr.Checkbox(value=EXPORT["full_audio"], label="Durée complète de l’audio")
+            preset = gr.Dropdown(PRESETS, value=EXPORT["default_preset"], label="Preset réseau social")
+            lip = gr.Slider(0.5, 5, step=0.01, value=facial["lip_sync_weight"], label="Intensité Lip-Sync · poids audio")
+            motion = gr.Slider(0.1, 2, step=0.01, value=facial["motion_scale"], label="Amplitude tête et corps",
+                               info="Agit sur le poids de la photo de référence.")
+            cfg = gr.Slider(1, 7, step=0.05, value=facial["text_cfg"], label="Guidage texte et expression · CFG")
+            trim = gr.Slider(0, 1, step=0.04, value=facial["preroll_frames"] / 25,
+                             label="Trim début vidéo (secondes)", info="Amorce silencieuse puis coupe à l’image près.")
+            positive = gr.Textbox(value=facial["positive_prompt"], lines=4, label="Prompt positif")
+            negative = gr.Textbox(value=facial["negative_prompt"], lines=3, label="Prompt négatif")
+            save = gr.Button("Sauvegarder ces réglages comme recette par défaut")
+            saved = gr.Markdown()
+        with gr.Column(min_width=320, elem_classes="panel"):
+            gr.Markdown("## 03 &nbsp; Rendu et export")
+            generate = gr.Button("2. Générer la Vidéo 1080p (Image + Son)", variant="primary", elem_id="generate")
+            gr.Markdown("Le texte affiché et les réglages actuels seront utilisés. Le calcul peut prendre plusieurs minutes.")
+            logs = gr.Textbox(label="Journal en direct", lines=7, interactive=False, elem_id="journal")
+            video = gr.Video(label="Aperçu final · 1080p", interactive=False, height=520, elem_id="screen")
+            download = gr.DownloadButton("Télécharger le MP4", value=None)
+    settings = [voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
+    source.change(lambda f: (preview(f), "", None, None), source, [original, text, french, state])
+    photos.upload(lambda: (0, "Photo active · 1"), outputs=[active, selected], queue=False)
+    photos.select(select_photo, outputs=[active, selected], queue=False)
+    full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
+    translate_btn.click(translate, [source, voice, speed], [text, french, state], **shared)
+    replay.click(speech, [text, voice, speed], [french, state], **shared)
+    save.click(save_recipe, settings, saved)
+    generate.click(render, [photos, active, text, state, *settings],
+                   [logs, video, download, french, state], **shared)
+
+
+if __name__ == "__main__":
+    STUDIO.mkdir(parents=True, exist_ok=True)
+    with COMFY_LOG.open("wb") as log, server(log):
+        demo.queue().launch(server_name="127.0.0.1", server_port=7860, share=False,
+                            inbrowser=True, show_error=True, enable_monitoring=False,
+                            theme=THEME, css=CSS, footer_links=[],
+                            js="() => {document.body.classList.add('dark')}")
