@@ -4,7 +4,6 @@ from collections import Counter
 from functools import cache
 import json
 import re
-from importlib.util import find_spec
 import os
 from pathlib import Path
 import subprocess
@@ -21,8 +20,6 @@ OUT = ROOT / "output" / "temp"
 MODELS = ROOT / "models"
 FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
 AUDIO = RECIPE["audio"]
-CHATTERBOX = MODELS / "chatterbox-multilingual"
-HAS_CHATTERBOX = (CHATTERBOX / "conds.pt").is_file() and find_spec("chatterbox") is not None
 EDGE_VOICES = (
     "fr-FR-VivienneMultilingualNeural",
     "fr-FR-DeniseNeural",
@@ -39,8 +36,6 @@ def local_voices():
 
 
 def engine_for(voice):
-    if HAS_CHATTERBOX and voice == "chatterbox-fr":
-        return "chatterbox"
     if voice in EDGE_VOICES:
         return "edge"
     if voice in local_voices():
@@ -181,37 +176,33 @@ def synthesize_kokoro(text, voice, speed, dest):
 
 
 def oral_style(text):
+    """Mark spoken pauses without changing the editable translation."""
+    text = re.sub(r"(^|[.!?]\s+)(en fait|au fond|tout d'abord|ensuite|en revanche|finalement|"
+                  r"pourtant|d'ailleurs|bien sûr|pour finir)[ \t]+(?=\w)",
+                  r"\1\2, ", text, flags=re.I | re.M)
     text = re.sub(r"[,;]\s+(?=(?:mais|et là|pourtant|alors|donc|parce que)\b)",
                   "... ", text, flags=re.I)
-    text = re.sub(r"\b(incroyable|génial|formidable|super|magnifique|bravo)\.(?=\s|$)",
+    return re.sub(r"\b(incroyable|génial|formidable|super|magnifique|bravo|fantastique)\.(?=\s|$)",
                   r"\1 !", text, flags=re.I)
-    return re.sub(r"(?m)^([^\n.!?]{4,55})\.$", r"\1 !", text)
 
 
 def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
-               dynamic=AUDIO.get("dynamic_style", False), emotion=AUDIO.get("emotion", .5)):
+               dynamic=AUDIO.get("dynamic_style", False)):
     if not text.strip():
         raise ValueError("Empty translation")
-    if dynamic:
-        text = oral_style(text)
     dest = work / "translated_speech_fr.wav"
     engine = engine_for(voice)
     if engine == "edge":
         import edge_tts
+
+        if dynamic:
+            text = oral_style(text)
 
         rate = f"{round((speed - 1) * 100):+d}%"
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             mp3 = Path(tmp) / "edge.mp3"
             edge_tts.Communicate(text, voice, rate=rate, pitch=f"{int(pitch):+d}Hz").save_sync(str(mp3))
             convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
-    elif engine == "chatterbox":
-        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
-        model = ChatterboxMultilingualTTS.from_local(str(CHATTERBOX), device="cuda")
-        samples = model.generate(text, language_id="fr", exaggeration=float(emotion))
-        with tempfile.TemporaryDirectory(dir=work) as tmp:
-            wav = Path(tmp) / "expressive.wav"
-            sf.write(wav, samples.detach().cpu().numpy().reshape(-1), model.sr)
-            convert(wav, dest, "-af", f"atempo={speed}", "-ar", "24000", "-ac", "1")
     else:
         synthesize_kokoro(text, voice, speed, dest)
     info = sf.info(dest)

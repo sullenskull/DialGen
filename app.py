@@ -44,8 +44,7 @@ PRESETS = [
 ]
 VOICES = [(f"Kokoro · {v} (local)", v) for v in audio.local_voices()]
 VOICES += [(f"Edge · {v} (en ligne)", v) for v in audio.EDGE_VOICES]
-if audio.HAS_CHATTERBOX:
-    VOICES.append(("Chatterbox · Français (local)", "chatterbox-fr"))
+
 
 
 def workspace():
@@ -62,16 +61,16 @@ def preview(source):
     return str(target)
 
 
-def speech(text, voice, speed, pitch, dynamic, emotion):
+def speech(text, voice, speed, pitch, dynamic):
     if not text or not text.strip():
         raise gr.Error("Saisissez ou traduisez le texte français.")
     folder = workspace()
-    audio.synthesize(text.strip(), voice, speed, folder, pitch, dynamic, emotion)
+    audio.synthesize(text.strip(), voice, speed, folder, pitch, dynamic)
     path = str(folder / "translated_speech_fr.wav")
-    return path, (text.strip(), voice, speed, pitch, dynamic, emotion, path)
+    return path, (text.strip(), voice, speed, pitch, dynamic, path)
 
 
-def translate(source, voice, speed, pitch, dynamic, emotion, progress=gr.Progress()):
+def translate(source, voice, speed, pitch, dynamic, progress=gr.Progress()):
     if not source:
         raise gr.Error("Ajoutez une source anglaise.")
     progress(0.05, desc="Extraction de la voix")
@@ -85,13 +84,13 @@ def translate(source, voice, speed, pitch, dynamic, emotion, progress=gr.Progres
     progress(0.55, desc="Traduction locale · Ollama ou Argos")
     french = audio.translate(english)
     progress(0.85, desc=f"Synthèse française · {audio.engine_for(voice).title()}")
-    return french, *speech(french, voice, speed, pitch, dynamic, emotion)
+    return french, *speech(french, voice, speed, pitch, dynamic)
 
 
-def save_recipe(voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
+def save_recipe(voice, speed, pitch, dynamic, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
     data = json.loads(CONFIG.read_text(encoding="utf-8"))
     data["audio"].update(tts_engine=audio.engine_for(voice), voice=voice, speech_rate=speed,
-                         pitch_hz=int(pitch), dynamic_style=dynamic, emotion=emotion)
+                         pitch_hz=int(pitch), dynamic_style=dynamic)
     data["facial"].update(lip_sync_weight=lip, motion_scale=motion, text_cfg=cfg,
                           trim_start=trim, preroll_frames=trim_frames(trim), positive_prompt=positive,
                           negative_prompt=negative)
@@ -225,7 +224,7 @@ def meter(percent, label):
             f'<progress style="width:100%;accent-color:#59e5c4" max="100" value="{percent}"></progress>')
 
 
-def render(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion,
+def render(images, index, text, state, voice, speed, pitch, dynamic, seconds, full, preset, lip, motion,
            cfg, trim, positive, negative, request: gr.Request, progress=gr.Progress()):
     session = request.session_hash
     partial = OUT / f"extrait_{uuid4().hex[:12]}.mp4"
@@ -234,7 +233,7 @@ def render(images, index, text, state, voice, speed, pitch, dynamic, emotion, se
     clock = clocks[session] = RenderClock()
     try:
         first = True
-        for row in render_job(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset,
+        for row in render_job(images, index, text, state, voice, speed, pitch, dynamic, seconds, full, preset,
                               lip, motion, cfg, trim, positive, negative, progress, partial, session):
             yield (*row, clock.display(), gr.Timer(1, active=True) if first else gr.skip())
             first = False
@@ -246,7 +245,7 @@ def render(images, index, text, state, voice, speed, pitch, dynamic, emotion, se
         marker.unlink(missing_ok=True)
 
 
-def render_job(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion,
+def render_job(images, index, text, state, voice, speed, pitch, dynamic, seconds, full, preset, lip, motion,
                cfg, trim, positive, negative, progress, partial, session):
     if not images:
         raise gr.Error("Ajoutez une photo de référence.")
@@ -257,7 +256,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, emotion
     messages = [f"Portrait {index + 1} · {preset} · 25 i/s"]
     progress(0.02, desc="Préparation de la voix")
     yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
-    key = (text.strip(), voice, speed, pitch, dynamic, emotion)
+    key = (text.strip(), voice, speed, pitch, dynamic)
     if not state or state[:-1] != key or not Path(state[-1]).exists():
         path, state = speech(*key)
         messages.append("Voix actualisée avec le texte affiché.")
@@ -390,12 +389,14 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             pitch = gr.Slider(-15, 20, step=1, value=sound.get("pitch_hz", 4),
                               label="Variation de ton / Intonation (Hz)", visible=sound["voice"] in audio.EDGE_VOICES,
                               info="Edge · décalage global de la hauteur de voix")
-            dynamic = gr.Checkbox(value=sound.get("dynamic_style", False), label="Style oral dynamique",
+            dynamic = gr.Checkbox(visible=sound["voice"] in audio.EDGE_VOICES,
+                                  value=sound.get("dynamic_style", False), label="Style oral dynamique",
                                   info="Adapte la ponctuation pour la lecture sans modifier le texte affiché.")
-            emotion = gr.Slider(.3, 1.2, step=.05, value=sound.get("emotion", .5),
-                                label="Expressivité émotionnelle (Chatterbox)", visible=sound["voice"] == "chatterbox-fr")
-            voice.change(lambda v: (gr.update(visible=v in audio.EDGE_VOICES),
-                                    gr.update(visible=v == "chatterbox-fr")), voice, [pitch, emotion], queue=False)
+            def show_edge_controls(v):
+                visible = v in audio.EDGE_VOICES
+                return gr.update(visible=visible), gr.update(visible=visible)
+
+            voice.change(show_edge_controls, voice, [pitch, dynamic], queue=False)
             translate_btn = gr.Button("1. Traduire & Générer l'Audio FR", variant="primary", elem_id="translate")
             text = gr.Textbox(label="Traduction française · modifiable", lines=5,
                               placeholder="Corrigez la traduction ou saisissez directement votre texte.")
@@ -430,7 +431,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             logs = gr.Textbox(label="Journal en direct", lines=7, interactive=False, elem_id="journal")
             video = gr.Video(label="Vidéo finale ou extrait", interactive=False, height=520, elem_id="screen")
             download = gr.DownloadButton("Télécharger le MP4", value=None)
-    vocal = [voice, speed, pitch, dynamic, emotion]
+    vocal = [voice, speed, pitch, dynamic]
     settings = [*vocal, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
     source.change(lambda f: (preview(f), "", None, None), source, [original, text, french, state])
     photos.upload(lambda: (0, "Photo active · 1"), outputs=[active, selected], queue=False)
