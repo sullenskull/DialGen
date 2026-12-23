@@ -220,7 +220,9 @@ def oral_style(text):
 
 def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
                dynamic=AUDIO.get("dynamic_style", False), style=AUDIO.get("style", "warm"),
-               temperature=AUDIO.get("temperature", .7)):
+               temperature=AUDIO.get("temperature", .7),
+               comma_pause_ms=AUDIO.get("comma_pause_ms", 120),
+               period_pause_ms=AUDIO.get("period_pause_ms", 300)):
     if not text.strip():
         raise ValueError("Empty translation")
     dest = work / "translated_speech_fr.wav"
@@ -240,7 +242,9 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
         result = subprocess.run([
             str(TTS_PYTHON), "-I", "-u", "-X", "utf8", str(ROOT / "scripts/tts_expressive.py"),
             "--voice", voice.split(":", 1)[1], "--style", style,
-            "--temperature", str(temperature), "--speed", str(speed), "--output", str(dest.resolve())
+            "--temperature", str(temperature), "--speed", str(speed),
+            "--comma-pause-ms", str(int(comma_pause_ms)), "--period-pause-ms", str(int(period_pause_ms)),
+            "--output", str(dest.resolve())
         ], cwd=ROOT, env=env, input=text.encode("utf-8"), stderr=subprocess.PIPE)
         if result.returncode:
             dest.unlink(missing_ok=True)
@@ -280,7 +284,7 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
     print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
 
 
-def process(source, folder, voice, speed, style, temperature):
+def process(source, folder, voice, speed, style, temperature, comma_pause_ms, period_pause_ms):
     print("Source:", source)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
@@ -288,7 +292,8 @@ def process(source, folder, voice, speed, style, temperature):
         print("EN:", english)
         french = translate(english)
         print("FR:", french)
-        synthesize(french, voice, speed, work, style=style, temperature=temperature)
+        synthesize(french, voice, speed, work, style=style, temperature=temperature,
+                   comma_pause_ms=comma_pause_ms, period_pause_ms=period_pause_ms)
         folder.mkdir(exist_ok=True)
         for file in work.iterdir():
             file.replace(folder / file.name)
@@ -307,6 +312,8 @@ def main():
     parser.add_argument("--speech-rate", type=float, default=AUDIO["speech_rate"])
     parser.add_argument("--style", choices=[key for _, key in STYLES], default=AUDIO.get("style", "warm"))
     parser.add_argument("--temperature", type=float, default=AUDIO.get("temperature", .7))
+    parser.add_argument("--comma-pause-ms", type=int, default=AUDIO.get("comma_pause_ms", 120))
+    parser.add_argument("--period-pause-ms", type=int, default=AUDIO.get("period_pause_ms", 300))
     args = parser.parse_args()
     if not 0.5 <= args.speech_rate <= 2:
         parser.error("Use a speech rate between 0.5 and 2")
@@ -332,7 +339,8 @@ def main():
     for source in sources:
         name = source.name if counts[source.stem.casefold()] > 1 else source.stem
         try:
-            process(source, OUT / name, args.voice, args.speech_rate, args.style, args.temperature)
+            process(source, OUT / name, args.voice, args.speech_rate, args.style, args.temperature,
+                    args.comma_pause_ms, args.period_pause_ms)
         except Exception as error:
             print(f"{source}: {type(error).__name__}: {error}", file=sys.stderr)
             failures += 1

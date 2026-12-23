@@ -1,5 +1,7 @@
 {
   "audio": {
+    "comma_pause_ms": 120,
+    "period_pause_ms": 300,
     "style": "warm",
     "temperature": 0.7,
     "tts_engine": "kokoro",

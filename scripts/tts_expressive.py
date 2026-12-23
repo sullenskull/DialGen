@@ -10,13 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
-PAUSE = RATE * 180 // 1000
 FADE = RATE * 15 // 1000
 
 
 def sentences(text):
     # Keep decimals and common French titles intact.
-    parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?])\s+", text.strip())
+    parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?,;…])(?:\s+|(?=[^\W\d_]))", text.strip())
     for i, part in enumerate(parts, 1):
         if not re.search(r"\w", part):
             raise ValueError(f"Phrase {i} vide ou sans mots.")
@@ -28,11 +27,13 @@ def blocks(text):
     groups = []
     while phrases:
         group = phrases.pop(0)
-        if len(group) < 40 or sum(bool(re.search(r"\w", w)) for w in group.split()) < 6:
+        while len(group) < 25 or sum(bool(re.search(r"\w", w)) for w in group.split()) < 4:
             if phrases:
                 group += " " + phrases.pop(0)
-            elif groups:
-                group = groups.pop() + " " + group
+            else:
+                if groups:
+                    group = groups.pop() + " " + group
+                break
         while len(group) > 180 or len(group.split()) > 26:
             # Prefer a clause boundary and leave enough context on both sides.
             cuts = [m.start() for m in re.finditer(" ", group[:181])
@@ -49,7 +50,7 @@ def blocks(text):
             groups.append(group[:cut].strip())
             group = group[cut:].strip()
         groups.append(group)
-    return [re.sub(r"\s*(?:[.!?]{2,}|…+)$", ".", g) for g in groups]
+    return [re.sub(r"\s*(?:[.!?]{2,}|…+)(?=\s|$)", ".", g) for g in groups]
 
 
 def clean_audio(wav):
@@ -60,8 +61,8 @@ def clean_audio(wav):
     active = np.flatnonzero(np.abs(wav) >= np.max(np.abs(wav)) * 10 ** (-35 / 20))
     # Leave a short margin to avoid fading the initial consonant.
     wav = wav[max(0, active[0]-FADE):active[-1]+1+FADE].copy()
-    if wav.size < RATE * .4:
-        raise ValueError("audio inférieur à 0,4 s après nettoyage")
+    if wav.size < RATE * .35:
+        raise ValueError("audio inférieur à 0,35 s après nettoyage")
     ramp = np.linspace(0, 1, FADE, dtype=np.float32)
     wav[:FADE] *= ramp
     wav[-FADE:] *= ramp[::-1]
@@ -76,10 +77,13 @@ def check_duration(text, seconds, label="Audio final"):
                          f"(minimum {minimum:.2f} s). Relancez la synthèse.")
 
 
-def assemble(text, output, synthesize, speed=1.0, temperature=.7):
+def assemble(text, output, synthesize, speed=1.0, temperature=.7,
+             comma_pause_ms=120, period_pause_ms=300):
     import numpy as np
     import soundfile as sf
 
+    if not 0 <= comma_pause_ms <= 800 or not 0 <= period_pause_ms <= 1500:
+        raise ValueError("Durée de pause hors limites")
     phrases = blocks(text)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory)
@@ -97,10 +101,12 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.7):
                         print(f"{label} · essai {attempt+1} à {temp:.2f} : {exc}", flush=True)
                         if attempt == 2:
                             raise ValueError(f"{label} invalide après 3 essais : {exc}") from exc
-                if i > 1:
-                    out.write(np.zeros(PAUSE, dtype="int16"))
                 out.write(data)
-                print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons)", flush=True)
+                pause = 0
+                if i < len(phrases):
+                    pause = period_pause_ms if sentence.endswith((".", "!", "?")) else comma_pause_ms
+                    out.write(np.zeros(RATE * pause // 1000, dtype="int16"))
+                print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons), pause {pause} ms", flush=True)
         seconds = sf.info(final).duration
         check_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
@@ -116,6 +122,8 @@ def main():
     parser.add_argument("--style", choices=STYLES, default="warm")
     parser.add_argument("--temperature", type=float, default=.7)
     parser.add_argument("--speed", type=float, default=1.)
+    parser.add_argument("--comma-pause-ms", type=int, default=120)
+    parser.add_argument("--period-pause-ms", type=int, default=300)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     text = (args.text or sys.stdin.buffer.read().decode("utf-8")).strip()
@@ -164,6 +172,9 @@ def main():
         nonlocal temperature
         temperature = temp
         parts = []
+        # The boundary type is kept by assemble. A trailing comma alone can
+        # prompt the model to continue speaking beyond the supplied words.
+        group = re.sub(r"[,;]$", ".", group)
         if args.style == "bright":
             group = re.sub(r"(?<!\.)\.(?=\s|$)", " !", group)
         elif args.style == "calm":
@@ -180,7 +191,8 @@ def main():
         wav = torchaudio.functional.resample(torch.cat(parts), engine.sample_rate, RATE)
         return (wav / max(1., wav.abs().max().item() / .97)).numpy()
 
-    assemble(text, args.output, synthesize, args.speed, args.temperature)
+    assemble(text, args.output, synthesize, args.speed, args.temperature,
+             args.comma_pause_ms, args.period_pause_ms)
 
 
 if __name__ == "__main__":
