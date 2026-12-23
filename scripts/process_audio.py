@@ -67,7 +67,8 @@ def engine_for(voice):
 PROMPT = (
     "Tu es un adaptateur de doublage français pour Instagram et TikTok. "
     "Traduis le sens de ce texte anglais en un français oral naturel, fluide, "
-    "chaleureux et dynamique, avec des phrases courtes et percutantes. "
+    "chaleureux et dynamique, avec des phrases courtes, un rythme naturel "
+    "et percutantes. "
     "Ne fais jamais de traduction littérale mot à mot. Renvoie uniquement le "
     "texte français prêt à être lu à voix haute."
 )

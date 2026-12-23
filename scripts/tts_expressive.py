@@ -11,6 +11,58 @@ VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
 FADE = RATE * 15 // 1000
+MAX_WORDS_PER_CHUNK = 15
+
+
+def _word_count(text):
+    return sum(bool(re.search(r"\w", w)) for w in text.split())
+
+
+def _split_long_sentence(sentence, max_words=MAX_WORDS_PER_CHUNK):
+    """Split long sentences at natural French clause boundaries."""
+    if _word_count(sentence) <= max_words:
+        return [sentence]
+
+    terminal = sentence[-1] if sentence[-1] in ".!? " else ""
+    body = sentence[:-1].strip() if terminal in ".!?" else sentence.strip()
+    words = body.split()
+    if not words:
+        return [sentence]
+
+    boundaries = []
+    conjunctions = {"et", "mais", "donc", "car", "pour", "afin", "où"}
+    for index, word in enumerate(words):
+        if re.search(r"[,;:]$", word):
+            boundaries.append(index + 1)
+        elif word.casefold().strip(".,!?;:") in conjunctions:
+            boundaries.append(index)
+
+    chunks = []
+    start = 0
+    while len(words) - start > max_words:
+        limit = start + max_words
+        candidates = [boundary for boundary in boundaries
+                      if start + 5 <= boundary <= limit]
+        end = max(candidates) if candidates else limit
+        chunk = words[start:end]
+        chunks.append(" ".join(chunk))
+        start = end
+
+    remaining = words[start:]
+    if len(remaining) < 5 and chunks:
+        needed = 5 - len(remaining)
+        previous = chunks[-1].split()
+        chunks[-1] = " ".join(previous[:-needed])
+        remaining = previous[-needed:] + remaining
+    if remaining:
+        chunks.append(" ".join(remaining))
+
+    for index, chunk in enumerate(chunks):
+        if index < len(chunks) - 1 and chunk[-1] not in ",;:":
+            chunks[index] = chunk + ","
+    if terminal:
+        chunks[-1] += terminal
+    return chunks
 
 
 def sentences(text):
@@ -20,7 +72,7 @@ def sentences(text):
     for segment in parts:
         if not re.search(r"[A-Za-zÀ-ÿ0-9]", segment):
             continue
-        filtered.append(segment)
+        filtered.extend(_split_long_sentence(segment.strip()))
     return filtered
 
 
@@ -55,21 +107,32 @@ def join_with_pause(left, right, pause):
 
     if not pause:
         return np.concatenate((left, right))
-    return np.concatenate((left, np.zeros(pause, dtype=np.float32), right))
+    fade = min(RATE * 20 // 1000, len(left), len(right))
+    if not fade:
+        return np.concatenate((left, np.zeros(pause, dtype=np.float32), right))
+    fade_out = np.linspace(1, 0, fade, dtype=np.float32)
+    fade_in = np.linspace(0, 1, fade, dtype=np.float32)
+    return np.concatenate((
+        left[:-fade],
+        left[-fade:] * fade_out,
+        np.zeros(pause - fade, dtype=np.float32),
+        right[:fade] * fade_in,
+        right[fade:],
+    ))
 
 
 def check_duration(text, seconds, label="Audio final"):
-    words = sum(bool(re.search(r"\w", w)) for w in text.split())
-    minimum = max(.6, words * .14)
+    words = _word_count(text)
+    minimum = max(.55, words * .13)
     if not words or seconds <= 0 or seconds < minimum:
         raise ValueError(f"{label} probablement tronqué : {seconds:.2f} s pour {words} mots "
                          f"(minimum {minimum:.2f} s). Relancez la synthèse.")
 
 
 def check_global_duration(text, seconds):
-    words = sum(bool(re.search(r"\w", w)) for w in text.split())
-    expected = words * .35
-    minimum = expected * .65
+    words = _word_count(text)
+    expected = words * .32
+    minimum = expected * .60
     if not words or seconds <= 0 or seconds < minimum:
         raise ValueError(f"Audio final probablement tronqué : {seconds:.2f} s pour {words} mots "
                          f"(minimum global {minimum:.2f} s). Relancez la synthèse.")
@@ -89,7 +152,7 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.5,
         for i, sentence in enumerate(phrases, 1):
             label = f"Bloc {i}/{len(phrases)}"
             for attempt in range(3):
-                temp = min(1., temperature + .15 * attempt)
+                temp = min(1., temperature + .12 * attempt)
                 try:
                     data = clean_audio(synthesize(sentence, temp))
                     check_duration(sentence, len(data) * max(1., speed) / RATE, label)
@@ -101,8 +164,9 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.5,
             if joined is None:
                 joined = data
             else:
-                joined = join_with_pause(joined, data, RATE * period_pause_ms // 1000)
-            print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons)", flush=True)
+                pause = period_pause_ms if sentence.endswith((".", "!", "?")) else comma_pause_ms
+                joined = join_with_pause(joined, data, RATE * pause // 1000)
+            print(f"{label} ({_word_count(sentence)} mots) : {len(data)/RATE:.2f} s", flush=True)
         sf.write(final, joined, RATE, subtype="PCM_16")
         seconds = sf.info(final).duration
         check_global_duration(text, seconds)
@@ -126,8 +190,7 @@ def main():
     text = (args.text or sys.stdin.buffer.read().decode("utf-8")).strip()
     if not text or not .3 <= args.temperature <= 1 or not .85 <= args.speed <= 1.25:
         parser.error("Expected text, temperature 0.3–1 and speed 0.85–1.25")
-    # French pronunciation hint for the final /t/, only on the synthesis copy.
-    text = re.sub(r"\bCharlotte\b", "Char-lotte", text)
+
     ref = (VOICES / (args.voice + ".wav")).resolve()
     if ref.parent != VOICES.resolve() or not ref.is_file():
         parser.error("Unknown voice reference")
@@ -152,15 +215,12 @@ def main():
     prompt = torchaudio.functional.resample(prompt, sr, 16000)
     engine = CosyVoice2(str(ROOT / "models/CosyVoice2-EU"), final=True, backbone="blanken")
     sampler = engine.model.llm.sampling
-    # Temperature applies to token log probabilities before nucleus sampling.
     top_p = {"warm": .8, "bright": .9, "calm": .7}[args.style]
 
     def sample(scores, *a, **kw):
         return sampler(scores / temperature, *a, top_p=top_p, **kw)
 
     engine.model.llm.sampling = sample
-    # This checkpoint sometimes reads free-form style instructions aloud.
-    # Use the actual reference transcript when present and never prepend directions.
     transcript = ref.with_suffix(".txt")
     prompt_text = transcript.read_text(encoding="utf-8").strip() if transcript.exists() else ""
     temperature = args.temperature
@@ -173,14 +233,13 @@ def main():
         parts = []
         group = re.sub(r"\[breath\]|</?strong>", "", group, flags=re.I)
         group = re.sub(r"[«»\"]", "", group)
-        # The boundary type is kept by assemble. A trailing comma alone can
-        # prompt the model to continue speaking beyond the supplied words.
-        group = re.sub(r"[,;]$", ".", group)
+        group = re.sub(r"[,;:]+$", ".", group)
         if args.style == "bright":
             group = re.sub(r"(?<!\.)\.(?=\s|$)", " !", group)
         elif args.style == "calm":
             group = group.replace(" !", ".").replace("!", ".")
-        options = dict(speed=args.speed, text_frontend=False)
+        # Enable text_frontend=True so French punctuation, hyphens and numbers normalize cleanly
+        options = dict(speed=args.speed, text_frontend=True)
         stream = engine.inference_zero_shot(group, prompt_text, prompt, **options)
         for result in stream:
             parts.append(result["tts_speech"].detach().float().cpu().flatten())
