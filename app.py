@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import gradio as gr
 import process_audio as audio
-from generate_video import GRAPH, server
+from generate_video import GRAPH, server, trim_frames, window_plan
 from recipe import RECIPE, EXPORT
 
 CONFIG = ROOT / "config/recipe.json"
@@ -44,6 +44,8 @@ PRESETS = [
 ]
 VOICES = [(f"Kokoro · {v} (local)", v) for v in audio.local_voices()]
 VOICES += [(f"Edge · {v} (en ligne)", v) for v in audio.EDGE_VOICES]
+if audio.HAS_CHATTERBOX:
+    VOICES.append(("Chatterbox · Français (local)", "chatterbox-fr"))
 
 
 def workspace():
@@ -60,16 +62,16 @@ def preview(source):
     return str(target)
 
 
-def speech(text, voice, speed):
+def speech(text, voice, speed, pitch, dynamic, emotion):
     if not text or not text.strip():
         raise gr.Error("Saisissez ou traduisez le texte français.")
     folder = workspace()
-    audio.synthesize(text.strip(), voice, speed, folder)
+    audio.synthesize(text.strip(), voice, speed, folder, pitch, dynamic, emotion)
     path = str(folder / "translated_speech_fr.wav")
-    return path, (text.strip(), voice, speed, path)
+    return path, (text.strip(), voice, speed, pitch, dynamic, emotion, path)
 
 
-def translate(source, voice, speed, progress=gr.Progress()):
+def translate(source, voice, speed, pitch, dynamic, emotion, progress=gr.Progress()):
     if not source:
         raise gr.Error("Ajoutez une source anglaise.")
     progress(0.05, desc="Extraction de la voix")
@@ -83,14 +85,15 @@ def translate(source, voice, speed, progress=gr.Progress()):
     progress(0.55, desc="Traduction locale · Ollama ou Argos")
     french = audio.translate(english)
     progress(0.85, desc=f"Synthèse française · {audio.engine_for(voice).title()}")
-    return french, *speech(french, voice, speed)
+    return french, *speech(french, voice, speed, pitch, dynamic, emotion)
 
 
-def save_recipe(voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
+def save_recipe(voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
     data = json.loads(CONFIG.read_text(encoding="utf-8"))
-    data["audio"].update(tts_engine=audio.engine_for(voice), voice=voice, speech_rate=speed)
+    data["audio"].update(tts_engine=audio.engine_for(voice), voice=voice, speech_rate=speed,
+                         pitch_hz=int(pitch), dynamic_style=dynamic, emotion=emotion)
     data["facial"].update(lip_sync_weight=lip, motion_scale=motion, text_cfg=cfg,
-                          preroll_frames=round(trim * 25), positive_prompt=positive,
+                          trim_start=trim, preroll_frames=trim_frames(trim), positive_prompt=positive,
                           negative_prompt=negative)
     data["export"].update(test_seconds=int(seconds), full_audio=full, default_preset=preset)
     with tempfile.NamedTemporaryFile("w", dir=CONFIG.parent, encoding="utf-8", delete=False) as f:
@@ -104,9 +107,7 @@ def cut_audio(path, seconds, full):
     if full:
         return Path(path)
     dest = workspace() / "test.wav"
-    with wave.open(str(path)) as src, wave.open(str(dest), "wb") as dst:
-        dst.setparams(src.getparams())
-        dst.writeframes(src.readframes(min(src.getnframes(), int(seconds * src.getframerate()))))
+    audio.convert(Path(path), dest, "-t", str(seconds), "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
     return dest
 
 
@@ -154,12 +155,28 @@ class RenderClock:
         self.samples = deque(maxlen=6)
         self.phase = None
         self.deadline = None
+        self.window_end = None
 
     def begin(self, phase):
         self.phase = phase
         self.last = time.monotonic()
+        self.window_end = None
+        self.deadline = None
         self.done = 0
         self.samples.clear()
+
+    def sampling_eta(self, line, index, done, total, windows):
+        # tqdm reports the remaining time for this window, not the whole job.
+        match = re.search(r"<((?:\d+:)?\d+:\d+)", line)
+        if not match or not done or done >= total or not 0 <= index < windows:
+            return
+        seconds = 0
+        for field in match[1].split(":"):
+            seconds = seconds * 60 + int(field)
+        if seconds:
+            self.window_end = time.monotonic() + seconds
+            future = (windows - index - 1) * total
+            self.deadline = self.window_end + future * seconds / (total - done)
 
     def observe(self, done, total, tail=0):
         if done <= self.done or done > total:
@@ -177,10 +194,17 @@ class RenderClock:
         elapsed = now - self.started
         if final:
             return f"**{final} en {minutes(elapsed)}** ({elapsed:.1f} s)"
-        eta = "Calcul en cours"
-        if self.deadline is not None:
-            eta = minutes(math.ceil(self.deadline - now)) if self.deadline > now else "Réévaluation…"
-        return f"Temps écoulé **{minutes(elapsed)}** · Temps restant estimé **{eta}**"
+        eta = {"animation": "Chargement / décodage", "upscale": "Agrandissement",
+               "export": "Encodage et contrôle"}.get(self.phase, "Préparation")
+        if self.deadline and self.deadline > now:
+            eta = minutes(math.ceil(self.deadline - now))
+        elif self.deadline:
+            eta += f" · +{minutes(now - self.deadline)}"
+        detail = ""
+        if self.window_end and self.window_end > now:
+            detail = f" · Fenêtre ComfyUI **{minutes(math.ceil(self.window_end - now))}**"
+        label = "ETA animation" if self.phase == "animation" else "Temps restant estimé"
+        return f"Temps écoulé **{minutes(elapsed)}** · {label} **{eta}**{detail}"
 
 
 def tick(request: gr.Request):
@@ -201,7 +225,7 @@ def meter(percent, label):
             f'<progress style="width:100%;accent-color:#59e5c4" max="100" value="{percent}"></progress>')
 
 
-def render(images, index, text, state, voice, speed, seconds, full, preset, lip, motion,
+def render(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion,
            cfg, trim, positive, negative, request: gr.Request, progress=gr.Progress()):
     session = request.session_hash
     partial = OUT / f"extrait_{uuid4().hex[:12]}.mp4"
@@ -210,7 +234,7 @@ def render(images, index, text, state, voice, speed, seconds, full, preset, lip,
     clock = clocks[session] = RenderClock()
     try:
         first = True
-        for row in render_job(images, index, text, state, voice, speed, seconds, full, preset,
+        for row in render_job(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset,
                               lip, motion, cfg, trim, positive, negative, progress, partial, session):
             yield (*row, clock.display(), gr.Timer(1, active=True) if first else gr.skip())
             first = False
@@ -222,7 +246,7 @@ def render(images, index, text, state, voice, speed, seconds, full, preset, lip,
         marker.unlink(missing_ok=True)
 
 
-def render_job(images, index, text, state, voice, speed, seconds, full, preset, lip, motion,
+def render_job(images, index, text, state, voice, speed, pitch, dynamic, emotion, seconds, full, preset, lip, motion,
                cfg, trim, positive, negative, progress, partial, session):
     if not images:
         raise gr.Error("Ajoutez une photo de référence.")
@@ -233,13 +257,15 @@ def render_job(images, index, text, state, voice, speed, seconds, full, preset, 
     messages = [f"Portrait {index + 1} · {preset} · 25 i/s"]
     progress(0.02, desc="Préparation de la voix")
     yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
-    if not state or state[:3] != (text.strip(), voice, speed) or not Path(state[3]).exists():
-        path, state = speech(text, voice, speed)
+    key = (text.strip(), voice, speed, pitch, dynamic, emotion)
+    if not state or state[:-1] != key or not Path(state[-1]).exists():
+        path, state = speech(*key)
         messages.append("Voix actualisée avec le texte affiché.")
     else:
-        path = state[3]
+        path = state[-1]
     wav = cut_audio(path, seconds, full)
-    frames = round(trim * 25)
+    frames = trim_frames(trim)
+    messages.append(f"Coupe vidéo · {frames} images ({frames/25:.2f} s) · son conservé dès 00:00")
     common = ["--preset", preset, "--audio", wav, "--preroll-frames", frames]
     if partial.with_suffix(".stop").exists():
         yield messages[0], None, None, path, state, meter(2, "Arrêté avant animation"), ""
@@ -248,9 +274,8 @@ def render_job(images, index, text, state, voice, speed, seconds, full, preset, 
         count = math.ceil(src.getnframes() * 25 / src.getframerate()) + frames
     graph = json.loads(GRAPH.read_text(encoding="utf-8"))
     settings = graph["6"]["inputs"]
-    window = settings["frame_window_size"]
+    window, windows = window_plan(settings, count)
     stride = window - settings["motion_frame"]
-    windows = 1 + math.ceil(max(0, count - window) / stride)
     steps_per_window = graph["14"]["inputs"]["steps"]
     total_steps = windows * steps_per_window
     clock = clocks[session]
@@ -281,13 +306,15 @@ def render_job(images, index, text, state, voice, speed, seconds, full, preset, 
             if event and clock.phase == "animation":
                 live_steps = True
                 done = min(total_steps, int(event[1]))
-                clock.observe(done, total_steps, total_steps * .24 / .66)
+                clock.observe(done, total_steps)
                 fraction = max(fraction, .10 + .66 * done / total_steps)
                 label = f"Animation · étape {done}/{total_steps}"
-            if sample and not live_steps and clock.phase == "animation":
+            if sample and clock.phase == "animation":
                 start, done, total = map(int, sample.groups())
                 step = start // stride
-                clock.observe(step * total + done, windows * total, windows * total * .24 / .66)
+                if not live_steps:
+                    clock.observe(step * total + done, windows * total)
+                clock.sampling_eta(line, step, done, total, windows)
                 fraction = max(fraction, min(.76, .10 + .66 * (step + done / total) / windows))
                 label = f"Animation · séquence {step+1}/{windows}"
             if saved_frames:
@@ -303,7 +330,7 @@ def render_job(images, index, text, state, voice, speed, seconds, full, preset, 
                 if clock.phase != "upscale":
                     clock.begin("upscale")
                     clock.last = animation_end
-                clock.observe(done, total, total * .07 / .17)
+                clock.observe(done, total)
                 fraction = 0.76 + 0.17 * done / total
                 label = "Agrandissement · RealESRGAN"
             progress(fraction, desc=label)
@@ -360,6 +387,15 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             voice = gr.Dropdown(VOICES, value=sound["voice"], label="Voix française",
                                 info="Kokoro reste local. Edge envoie le texte français à Microsoft.")
             speed = gr.Slider(0.8, 1.3, value=sound["speech_rate"], step=0.01, label="Vitesse de parole")
+            pitch = gr.Slider(-15, 20, step=1, value=sound.get("pitch_hz", 4),
+                              label="Variation de ton / Intonation (Hz)", visible=sound["voice"] in audio.EDGE_VOICES,
+                              info="Edge · décalage global de la hauteur de voix")
+            dynamic = gr.Checkbox(value=sound.get("dynamic_style", False), label="Style oral dynamique",
+                                  info="Adapte la ponctuation pour la lecture sans modifier le texte affiché.")
+            emotion = gr.Slider(.3, 1.2, step=.05, value=sound.get("emotion", .5),
+                                label="Expressivité émotionnelle (Chatterbox)", visible=sound["voice"] == "chatterbox-fr")
+            voice.change(lambda v: (gr.update(visible=v in audio.EDGE_VOICES),
+                                    gr.update(visible=v == "chatterbox-fr")), voice, [pitch, emotion], queue=False)
             translate_btn = gr.Button("1. Traduire & Générer l'Audio FR", variant="primary", elem_id="translate")
             text = gr.Textbox(label="Traduction française · modifiable", lines=5,
                               placeholder="Corrigez la traduction ou saisissez directement votre texte.")
@@ -375,8 +411,8 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             motion = gr.Slider(0.1, 2, step=0.01, value=facial["motion_scale"], label="Amplitude tête et corps",
                                info="Agit sur le poids de la photo de référence.")
             cfg = gr.Slider(1, 7, step=0.05, value=facial["text_cfg"], label="Guidage texte et expression · CFG")
-            trim = gr.Slider(0, 1, step=0.04, value=facial["preroll_frames"] / 25,
-                             label="Trim début vidéo (secondes)", info="Amorce silencieuse puis coupe à l’image près.")
+            trim = gr.Slider(0, 1, step=0.01, value=facial.get("trim_start", facial["preroll_frames"] / 25),
+                             label="Trim début vidéo (secondes)", info="Coupe à l’image supérieure à 25 i/s. 0,90 s donne 23 images.")
             positive = gr.Textbox(value=facial["positive_prompt"], lines=4, label="Prompt positif")
             negative = gr.Textbox(value=facial["negative_prompt"], lines=3, label="Prompt négatif")
             save = gr.Button("Sauvegarder ces réglages comme recette par défaut")
@@ -394,13 +430,14 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             logs = gr.Textbox(label="Journal en direct", lines=7, interactive=False, elem_id="journal")
             video = gr.Video(label="Vidéo finale ou extrait", interactive=False, height=520, elem_id="screen")
             download = gr.DownloadButton("Télécharger le MP4", value=None)
-    settings = [voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
+    vocal = [voice, speed, pitch, dynamic, emotion]
+    settings = [*vocal, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
     source.change(lambda f: (preview(f), "", None, None), source, [original, text, french, state])
     photos.upload(lambda: (0, "Photo active · 1"), outputs=[active, selected], queue=False)
     photos.select(select_photo, outputs=[active, selected], queue=False)
     full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
-    translate_btn.click(translate, [source, voice, speed], [text, french, state], **shared)
-    replay.click(speech, [text, voice, speed], [french, state], **shared)
+    translate_btn.click(translate, [source, *vocal], [text, french, state], **shared)
+    replay.click(speech, [text, *vocal], [french, state], **shared)
     save.click(save_recipe, settings, saved)
     rendering = generate.click(render, [photos, active, text, state, *settings],
                    [logs, video, download, french, state, bar, stop_info, timing, timer],

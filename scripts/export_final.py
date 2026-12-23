@@ -12,7 +12,7 @@ import mediapipe as mp
 import numpy as np
 from PIL import Image
 
-from generate_video import PREROLL, RAW, audio_source, duration
+from generate_video import PREROLL, RAW, audio_source, duration, video_trim
 from prepare_images import REFERENCE, detector, size
 from recipe import EXPORT, ROOT, video_options
 
@@ -101,7 +101,7 @@ def export(preset, audio, fps, crf, audio_bitrate, output_name=None, preroll=PRE
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(RAW), "-i", str(master),
             "-map", "0:v:0", "-map", "1:a:0", "-vf",
-            f"trim=start_frame={preroll},setpts=PTS-STARTPTS,crop={width}:{height},setsar=1",
+            video_trim(preroll, preroll + count) + f",crop={width}:{height},setsar=1",
             "-fps_mode", "passthrough", "-c:v", "libx264", "-profile:v", "high",
             "-preset", "slow", "-crf", str(crf), "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-ac", "2",

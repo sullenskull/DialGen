@@ -23,7 +23,7 @@
   }},
   "9": {"class_type": "WanVideoTextEncodeCached", "inputs": {
     "model_name": "umt5-xxl-enc-bf16.safetensors", "precision": "bf16", "device": "gpu",
-    "quantization": "disabled", "use_disk_cache": false,
+    "quantization": "disabled", "use_disk_cache": true,
     "positive_prompt": "calm steady head posture, natural relaxed mouth, distinct lip closure on bilabial sounds, clear jaw and lip articulation while speaking French, subtle natural micro-expressions, direct eye contact, locked camera, photorealistic",
     "negative_prompt": "closed eyes, puckered lips, duck face, frozen static smile, stiff jaw, excessive nodding, rapid blinking, camera shake, blur"
   }},
@@ -31,7 +31,7 @@
     "model": "Wan2_1-InfiniTetalk-Single_fp16.safetensors"
   }},
   "11": {"class_type": "WanVideoBlockSwap", "inputs": {
-    "blocks_to_swap": 28, "offload_img_emb": true, "offload_txt_emb": true,
+    "blocks_to_swap": 26, "offload_img_emb": false, "offload_txt_emb": false,
     "use_non_blocking": true, "prefetch_blocks": 1
   }},
   "12": {"class_type": "WanVideoLoraSelect", "inputs": {

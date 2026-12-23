@@ -24,8 +24,26 @@ COMFY = ROOT / "ComfyUI"
 API = "http://127.0.0.1:8188/api"
 GRAPH = ROOT / "workflows/audio_driven_1080p.json"
 RAW = TEMP / "raw_video.mp4"
-PREROLL = RECIPE["facial"]["preroll_frames"]
+
+
+def trim_frames(seconds):
+    return math.ceil(round(seconds * 25, 8))
+
+
+PREROLL = trim_frames(RECIPE["facial"].get("trim_start", RECIPE["facial"]["preroll_frames"] / 25))
 ANALYSIS = TEMP / "analysis_16k.wav"
+
+
+def video_trim(start, end):
+    return f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS"
+
+
+def window_plan(settings, count):
+    """Keep the original number of windows, shrink padding in 4n+1 increments."""
+    limit, overlap = settings["frame_window_size"], settings["motion_frame"]
+    windows = max(1, math.ceil((count - overlap) / (limit - overlap)))
+    size = overlap + 4 * math.ceil((count - overlap) / (4 * windows))
+    return min(limit, max(33, size)), windows
 
 
 def audio_source(path):
@@ -105,8 +123,9 @@ def save_excerpt(work, audio, output, start, count, fps):
     try:
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-framerate", str(fps),
-            "-start_number", str(start), "-i", str(folder / "frame_%05d.png"),
+            "-start_number", "0", "-i", str(folder / "frame_%05d.png"),
             "-i", str(audio), "-map", "0:v", "-map", "1:a", "-t", str((end-start)/fps),
+            "-vf", video_trim(start, end), "-fps_mode", "passthrough",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "48000", "-b:a", "256k", "-movflags", "+faststart", str(tmp)
         ], check=True)
@@ -199,7 +218,8 @@ def analysis_audio(audio, count, fps, preroll=PREROLL):
     samples = count * 16000 // fps
     filters = ("acompressor=threshold=0.1:ratio=1.8:attack=6:release=65:makeup=1.4,"
                "dynaudnorm=framelen=80:gausssize=7:peak=0.94:maxgain=3,"
-               f"aresample=16000,adelay={silence}S:all=1,apad=whole_len={samples}")
+               f"aresample=16000,adelay={silence}S:all=1,apad=whole_len={samples},"
+               f"atrim=end_sample={samples},asetpts=PTS-STARTPTS")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y", "-i", str(audio),
                     "-af", filters, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
                     str(ANALYSIS)], check=True)
@@ -232,7 +252,10 @@ def animate(graph, work, reference, audio, count, fps, stop=None):
     stage["2"]["inputs"]["audio"] = f"{work.name}/{audio.name}"
     with Image.open(reference) as image:
         width, height = (math.ceil(n / 32) * 16 for n in image.size)
-    stage["6"]["inputs"].update(width=width, height=height, output_path=str(work))
+    window, windows = window_plan(stage["6"]["inputs"], count)
+    stage["6"]["inputs"].update(width=width, height=height, output_path=str(work),
+                                frame_window_size=window)
+    print(f"InfiniteTalk: {windows} fenêtres de {window} images, {count/fps:.2f} s avec amorce")
     stage["8"]["inputs"].update(num_frames=count, fps=fps)
     stage["path"] = {"class_type": "PreviewAny", "inputs": {"source": ["15", 1]}}
     print(f"InfiniteTalk: {width}x{height}, {count} frames at {fps} fps")
