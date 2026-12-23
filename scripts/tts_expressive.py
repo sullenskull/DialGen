@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
-PAUSE = RATE // 5
+PAUSE = RATE * 180 // 1000
+FADE = RATE * 15 // 1000
 
 
 def sentences(text):
@@ -22,14 +23,49 @@ def sentences(text):
     return parts
 
 
-def clauses(sentence):
-    # Long sentences can themselves exceed the model's usable window.
-    words = sentence.split()
-    while len(words) > 24:
-        cut = next((i for i in range(22, 8, -1) if words[i-1].endswith((",", ";", ":"))), 18)
-        yield " ".join(words[:cut])
-        words = words[cut:]
-    yield " ".join(words)
+def blocks(text):
+    phrases = sentences(" ".join(text.split()))
+    groups = []
+    while phrases:
+        group = phrases.pop(0)
+        if len(group) < 40 or sum(bool(re.search(r"\w", w)) for w in group.split()) < 6:
+            if phrases:
+                group += " " + phrases.pop(0)
+            elif groups:
+                group = groups.pop() + " " + group
+        while len(group) > 180 or len(group.split()) > 26:
+            # Prefer a clause boundary and leave enough context on both sides.
+            cuts = [m.start() for m in re.finditer(" ", group[:181])
+                    if 40 <= m.start() <= len(group) - 40
+                    and 6 <= len(group[:m.start()].split()) <= 24
+                    and len(group[m.end():].split()) >= 6]
+            target = min(130, len(group) // 2)
+            if cuts:
+                cut = min(cuts, key=lambda n: (group[n-1] not in ",;:", abs(n-target)))
+            else:
+                cut = group.rfind(" ", 40, 180)
+                if cut < 0:
+                    cut = 180
+            groups.append(group[:cut].strip())
+            group = group[cut:].strip()
+        groups.append(group)
+    return [re.sub(r"\s*(?:[.!?]{2,}|…+)$", ".", g) for g in groups]
+
+
+def clean_audio(wav):
+    import numpy as np
+
+    if not wav.size or not np.isfinite(wav).all() or np.max(np.abs(wav)) < .001:
+        raise ValueError("audio vide ou silencieux")
+    active = np.flatnonzero(np.abs(wav) >= np.max(np.abs(wav)) * 10 ** (-35 / 20))
+    # Leave a short margin to avoid fading the initial consonant.
+    wav = wav[max(0, active[0]-FADE):active[-1]+1+FADE].copy()
+    if wav.size < RATE * .4:
+        raise ValueError("audio inférieur à 0,4 s après nettoyage")
+    ramp = np.linspace(0, 1, FADE, dtype=np.float32)
+    wav[:FADE] *= ramp
+    wav[-FADE:] *= ramp[::-1]
+    return wav
 
 
 def check_duration(text, seconds, label="Audio final"):
@@ -40,32 +76,31 @@ def check_duration(text, seconds, label="Audio final"):
                          f"(minimum {minimum:.2f} s). Relancez la synthèse.")
 
 
-def assemble(text, output, synthesize, speed=1.0):
+def assemble(text, output, synthesize, speed=1.0, temperature=.7):
     import numpy as np
     import soundfile as sf
 
-    phrases = sentences(text)
+    phrases = blocks(text)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory)
         final = tmp / "joined.wav"
         with sf.SoundFile(final, "w", RATE, 1, subtype="PCM_16") as out:
             for i, sentence in enumerate(phrases, 1):
-                label = f"Phrase {i}/{len(phrases)}"
-                segment = tmp / f"phrase_{i:04d}.wav"
-                with sf.SoundFile(segment, "w", RATE, 1, subtype="PCM_16") as part:
-                    for clause in clauses(sentence):
-                        wav = synthesize(clause)
-                        if not wav.size or not np.isfinite(wav).all() or np.max(np.abs(wav)) < .001:
-                            raise ValueError(f"{label} vide ou silencieuse. Relancez la synthèse.")
-                        # Compare individual clauses at normal speed. The final
-                        # guard below always uses the actual exported duration.
-                        check_duration(clause, len(wav) * max(1., speed) / RATE, label)
-                        part.write(wav)
-                data, _ = sf.read(segment, dtype="int16")
+                label = f"Bloc {i}/{len(phrases)}"
+                for attempt in range(3):
+                    temp = min(1., temperature + .15 * attempt)
+                    try:
+                        data = clean_audio(synthesize(sentence, temp))
+                        check_duration(sentence, len(data) * max(1., speed) / RATE, label)
+                        break
+                    except ValueError as exc:
+                        print(f"{label} · essai {attempt+1} à {temp:.2f} : {exc}", flush=True)
+                        if attempt == 2:
+                            raise ValueError(f"{label} invalide après 3 essais : {exc}") from exc
                 if i > 1:
                     out.write(np.zeros(PAUSE, dtype="int16"))
                 out.write(data)
-                print(f"{label} : {len(data)/RATE:.2f} s", flush=True)
+                print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons)", flush=True)
         seconds = sf.info(final).duration
         check_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
@@ -116,14 +151,18 @@ def main():
     top_p = {"warm": .8, "bright": .9, "calm": .7}[args.style]
 
     def sample(scores, *a, **kw):
-        return sampler(scores / args.temperature, *a, top_p=top_p, **kw)
+        return sampler(scores / temperature, *a, top_p=top_p, **kw)
 
     engine.model.llm.sampling = sample
     # This checkpoint sometimes reads free-form style instructions aloud.
     # Use the actual reference transcript when present and never prepend directions.
     transcript = ref.with_suffix(".txt")
     prompt_text = transcript.read_text(encoding="utf-8").strip() if transcript.exists() else ""
-    def synthesize(group):
+    temperature = args.temperature
+
+    def synthesize(group, temp):
+        nonlocal temperature
+        temperature = temp
         parts = []
         if args.style == "bright":
             group = re.sub(r"(?<!\.)\.(?=\s|$)", " !", group)
@@ -141,7 +180,7 @@ def main():
         wav = torchaudio.functional.resample(torch.cat(parts), engine.sample_rate, RATE)
         return (wav / max(1., wav.abs().max().item() / .97)).numpy()
 
-    assemble(text, args.output, synthesize, args.speed)
+    assemble(text, args.output, synthesize, args.speed, args.temperature)
 
 
 if __name__ == "__main__":
