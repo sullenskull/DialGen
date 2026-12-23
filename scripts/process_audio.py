@@ -1,4 +1,4 @@
-"""Batch EN → FR dubbing. Kokoro is local. Edge sends French text to Microsoft."""
+"""Batch EN → FR dubbing. CosyVoice2 is local. Edge sends French text to Microsoft."""
 import argparse
 import asyncio
 from collections import Counter
@@ -36,12 +36,9 @@ def expressive_voices():
 
 EDGE_VOICES = (
     "fr-FR-YvetteNeural",
-    "fr-CA-SylvieNeural",
-    "fr-FR-VivienneMultilingualNeural",
-    "fr-FR-DeniseNeural",
-    "fr-FR-EloiseNeural",
     "fr-BE-CharlineNeural",
     "fr-CH-ArianeNeural",
+    "fr-CA-SylvieNeural",
 )
 
 
@@ -55,14 +52,8 @@ def edge_catalog():
     try:
         rows = asyncio.run(fetch())
     except Exception as exc:
-        raise RuntimeError("Catalogue Edge inaccessible. Réessayez ou choisissez Kokoro.") from exc
+        raise RuntimeError("Catalogue Edge inaccessible. Réessayez ou choisissez CosyVoice2.") from exc
     return {row["ShortName"]: row["Name"] for row in rows if row["ShortName"] in EDGE_VOICES}
-
-
-@cache
-def local_voices():
-    with np.load(MODELS / "Kokoro-82M/voices-v1.0.bin", allow_pickle=False) as bank:
-        return tuple(sorted(v for v in bank.files if v.startswith(("ff_", "fm_"))))
 
 
 def engine_for(voice):
@@ -70,21 +61,15 @@ def engine_for(voice):
         return "expressive"
     if voice in EDGE_VOICES:
         return "edge"
-    if voice in local_voices():
-        return "kokoro"
     raise ValueError(f"Unknown French voice: {voice}")
 
 
 PROMPT = (
-    "Traduis le sens de ce discours anglais en un français de France oral, naturel, "
-    "fluide et percutant, sans anglicismes. Reste strictement fidèle à chaque phrase. "
-    "Conserve tous les détails et les pronoms : I = je, we = nous, you = vous. "
-    "Ne transforme jamais un témoignage personnel en argument commercial. "
-    "N'ajoute rien. Reformule librement la syntaxe : coupe les longues phrases, "
-    "évite les suites de participes présents, les mots anglais et les calques. "
-    "Emploie plusieurs phrases simples, spontanées, comme dans une conversation. "
-    "Exprime les idées implicites en contexte plutôt que de traduire mot à mot. "
-    "Garde les noms propres. Renvoie uniquement le discours traduit."
+    "Tu es un adaptateur de doublage français pour Instagram et TikTok. "
+    "Traduis le sens de ce texte anglais en un français oral naturel, fluide, "
+    "chaleureux et dynamique, avec des phrases courtes et percutantes. "
+    "Ne fais jamais de traduction littérale mot à mot. Renvoie uniquement le "
+    "texte français prêt à être lu à voix haute."
 )
 # CTranslate2 needs the cuBLAS and cuDNN DLLs shipped with the CUDA torch wheel.
 if os.name == "nt":
@@ -147,64 +132,28 @@ def translate(english):
     try:
         names = {m["name"] for m in ollama("tags")["models"]
                  if not m.get("remote_host") and not m.get("remote_model") and m.get("size", 0) > 0}
-        model = next((name for prefix in ("qwen3.8:", "qwen2.5:", "llama3", "qwen3:")
+        model = next((name for prefix in ("qwen2.5:", "llama3")
                       for name in sorted(names) if name.startswith(prefix) and "cloud" not in name.lower()), None)
         if not model:
             raise ValueError("No compatible local Ollama model")
         print("Ollama:", model)
-        messages = [{"role": "system", "content": PROMPT}]
-        review = (
-            "Relis ta traduction en la comparant à l'anglais phrase par phrase. "
-            "Corrige les contresens, les omissions et la grammaire. Remplace les "
-            "traductions littérales maladroites par ce que dirait une personne "
-            "francophone dans cette situation. Vérifie le sens précis des verbes, "
-            "des négations et des expressions en contexte. Évite les répétitions. "
-            "Remplace tous les anglicismes sauf les noms propres : look devient "
-            "tenue, shopping devient achats, planning devient programme. "
-            "Privilégie le français parlé : par exemple, « Quand je manque "
-            "d'inspiration » plutôt que « Quand je suis bloqué » pour un choix créatif. "
-            "Utilise des questions indirectes naturelles, sans calquer l'anglais. "
-            "Renvoie uniquement la version française finale prête à être lue."
-        )
-        for instruction in (english, review):
-            messages.append({"role": "user", "content": instruction})
-            result = ollama("chat", {
-                "model": model, "stream": False, "think": False,
-                "options": {"temperature": 0, "num_ctx": max(4096, 2 * len(english))},
-                "messages": messages,
-            })
-            french = result["message"]["content"].strip()
-            if not french or french == english or result.get("done_reason") == "length":
-                raise ValueError("Incomplete Ollama translation")
-            messages.append({"role": "assistant", "content": french})
+        result = ollama("chat", {
+            "model": model, "stream": False, "think": False,
+            "options": {"temperature": 0, "num_ctx": max(4096, 2 * len(english))},
+            "messages": [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": english},
+            ],
+        })
+        french = result["message"]["content"].strip()
+        if not french or french == english or result.get("done_reason") == "length":
+            raise ValueError("Incomplete Ollama translation")
         return french
     except (OSError, KeyError, ValueError) as error:
         print(f"Ollama: {error}. Using Argos EN → FR.", file=sys.stderr)
         from argostranslate import translate as argos
 
         return argos.translate(english, "en", "fr").strip()
-
-
-@cache
-def kokoro():
-    from kokoro_onnx import Kokoro
-
-    folder = MODELS / "Kokoro-82M"
-    return Kokoro(str(folder / "kokoro-v1.0.onnx"), str(folder / "voices-v1.0.bin"))
-
-
-def synthesize_kokoro(text, voice, speed, dest):
-    from phonemizer import phonemize
-
-    model = kokoro()  # Configures the bundled eSpeak library.
-    # Otherwise eSpeak's (en)/(fr) markers around brands are read aloud.
-    phones = phonemize(text, language="fr-fr", language_switch="remove-flags",
-                       preserve_punctuation=True, with_stress=True, strip=True)
-    samples, rate = model.create(phones, voice=voice, is_phonemes=True, speed=speed)
-    peak = np.max(np.abs(samples))
-    if not np.isfinite(peak) or peak < 0.001:
-        raise ValueError("Invalid Kokoro audio")
-    sf.write(dest, samples / max(1, peak / 0.97), rate, subtype="PCM_16")
 
 
 def oral_style(text):
@@ -270,7 +219,7 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
             request.save_sync(str(mp3))
             convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
     else:
-        synthesize_kokoro(text, voice, speed, dest)
+        raise ValueError(f"Unknown French voice: {voice}")
     info = sf.info(dest)
     if info.channels != 1 or info.samplerate != 24000 or not info.frames:
         dest.unlink(missing_ok=True)
@@ -307,8 +256,8 @@ def main():
     group.add_argument("--input-dir", type=Path)
     parser.add_argument("--source-lang", choices=["en"], default="en")
     parser.add_argument("--target-lang", choices=["fr"], default="fr")
-    parser.add_argument("--tts-engine", choices=["kokoro", "edge", "expressive"])
-    parser.add_argument("--voice", choices=expressive_voices() + local_voices() + EDGE_VOICES)
+    parser.add_argument("--tts-engine", choices=["edge", "expressive"])
+    parser.add_argument("--voice", choices=expressive_voices() + EDGE_VOICES)
     parser.add_argument("--speech-rate", type=float, default=AUDIO["speech_rate"])
     parser.add_argument("--style", choices=[key for _, key in STYLES], default=AUDIO.get("style", "warm"))
     parser.add_argument("--temperature", type=float, default=AUDIO.get("temperature", .7))
@@ -320,7 +269,7 @@ def main():
     if not args.voice:
         args.voice = AUDIO["voice"]
         if args.tts_engine and args.tts_engine != engine_for(args.voice):
-            args.voice = {"edge": EDGE_VOICES[0], "kokoro": "ff_siwis",
+            args.voice = {"edge": EDGE_VOICES[0],
                           "expressive": "expressive:default_fr"}[args.tts_engine]
     if args.tts_engine and args.tts_engine != engine_for(args.voice):
         parser.error("Voice and TTS engine do not match")

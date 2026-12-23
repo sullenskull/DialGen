@@ -14,6 +14,7 @@ from statistics import median
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,11 +50,10 @@ def studio_choices():
 
 
 VOICES = studio_choices()
-VOICES += [(f"Kokoro · {v} (local)", v) for v in audio.local_voices()]
 initial_voice = RECIPE["audio"]["voice"]
 if initial_voice.startswith("expressive:") and initial_voice not in audio.expressive_voices():
     initial_voice = VOICES[0][1]
-voice_info = "Kokoro reste local. Edge envoie le texte français à Microsoft."
+voice_info = "CosyVoice2 reste local. Edge envoie le texte français à Microsoft."
 edge_choices = audio.EDGE_VOICES
 if initial_voice in edge_choices:
     try:
@@ -104,6 +104,32 @@ def speech(text, voice, speed, pitch, dynamic, style, temperature, comma_pause_m
     stamp = time.strftime("%Y%m%d_%H%M%S")
     path = str(wav.rename(folder / f"fr_{stamp}_{folder.name}.wav"))
     return path, (text.strip(), voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms, path)
+
+
+def import_reference(wav, transcript):
+    if not wav:
+        raise gr.Error("Ajoutez un WAV de référence.")
+    source = Path(wav)
+    if source.suffix.lower() != ".wav":
+        raise gr.Error("La voix de référence doit être un fichier WAV.")
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem).strip("_")
+    if not stem:
+        raise gr.Error("Nom de fichier WAV invalide.")
+    target = audio.VOICE_DIR / f"{stem}.wav"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    target_txt = target.with_suffix(".txt")
+    if transcript:
+        transcript_source = Path(transcript)
+        if transcript_source.suffix.lower() != ".txt":
+            raise gr.Error("La transcription doit être un fichier TXT.")
+        target_txt.write_text(transcript_source.read_text(encoding="utf-8").strip(),
+                             encoding="utf-8")
+    else:
+        target_txt.unlink(missing_ok=True)
+    value = f"expressive:{stem}"
+    choices = studio_choices() + [item for item in VOICES if not item[1].startswith("expressive:")]
+    return gr.update(choices=choices, value=value), f"Voix importée · {stem}"
 
 
 def voice_preview(path, voice):
@@ -444,6 +470,12 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
 
             rescan = gr.Button("Actualiser les références WAV", size="sm")
             rescan.click(refresh_references, voice, voice, queue=False)
+            reference = gr.File(label="Importer ma voix de référence (.wav)",
+                                file_types=[".wav"])
+            reference_text = gr.File(label="Transcription optionnelle (.txt)",
+                                     file_types=[".txt"])
+            import_reference_btn = gr.Button("Importer et sélectionner cette voix", size="sm")
+            import_status = gr.Markdown()
             studio = initial_voice.startswith("expressive:")
             low, high = (.85, 1.25) if studio else (.8, 1.3)
             speed = gr.Slider(low, high, value=min(high, max(low, sound["speech_rate"])),
@@ -519,6 +551,8 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
     photos.select(select_photo, outputs=[active, selected], queue=False)
     full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
     translate_btn.click(translate, [source, *vocal], [text, french, state], **shared)
+    import_reference_btn.click(import_reference, [reference, reference_text],
+                               [voice, import_status], queue=False)
     replay.click(refresh_voice, [text, *vocal, state], [french, state], **shared)
     save.click(save_recipe, settings, saved)
     rendering = generate.click(render, [photos, active, text, state, *settings],

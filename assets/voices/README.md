@@ -1,13 +1,15 @@
 # Voix françaises locales
 
-La référence default_fr.wav est une voix synthétique de 6,36 secondes créée
-localement avec Kokoro-82M et le timbre ff_siwis.
+La référence default_fr.wav est une voix humaine de 8 secondes créée avec
+fr-BE-CharlineNeural et une intonation de +4 Hz. Son fichier default_fr.txt
+contient la transcription exacte utilisée pour le clonage.
 
 Ajoutez ici un WAV par voix autorisée, de préférence 6 à 8 secondes de français
 sans musique. Le moteur lit au maximum 25 secondes. Une transcription exacte
 dans un fichier .txt de même nom est facultative. Cliquez sur « Actualiser les
-références WAV ». Les références personnelles sont ignorées par Git. Réservez
-le nom default_fr à la référence distribuée.
+références WAV ». Les références personnelles sont ignorées par Git. Réservez le nom default_fr à la
+référence distribuée. Vous pouvez aussi importer un WAV et sa transcription
+facultative depuis l’interface DialGen.
 
 ## Installation Windows et Python 3.11
 
