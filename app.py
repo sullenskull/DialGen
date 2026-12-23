@@ -482,7 +482,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                               step=0.01, label="Vitesse de parole")
             style = gr.Dropdown(audio.STYLES, value=sound.get("style", "warm"), visible=studio,
                                 label="Style / Émotion vocale")
-            temperature = gr.Slider(.3, 1, step=.01, value=sound.get("temperature", .7),
+            temperature = gr.Slider(.3, 1, step=.01, value=sound.get("temperature", .5),
                                     visible=studio, label="Expressivité / Respiration",
                                     info="Une température plus élevée augmente la variété des intonations.")
             pitch = gr.Slider(-15, 20, step=1, value=sound.get("pitch_hz", 4),
@@ -495,7 +495,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                                        value=sound.get("comma_pause_ms", 120), label="Pause aux virgules (ms)",
                                        info="Virgules et points-virgules entre les blocs.")
             period_pause_ms = gr.Slider(0, 1500, step=50, precision=0, visible=studio,
-                                        value=sound.get("period_pause_ms", 300), label="Pause aux points (ms)",
+                                        value=sound.get("period_pause_ms", 240), label="Pause aux points (ms)",
                                         info="Points, exclamations et questions entre les blocs.")
 
             def voice_controls(v, rate):

@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -30,30 +31,11 @@ def sentences(text):
 def blocks(text):
     phrases = sentences(" ".join(text.split()))
     groups = []
+    greeting = re.compile(r"^(?:bonjour|bonsoir|salut|coucou|hey|hello)\b", re.I)
     while phrases:
         group = phrases.pop(0)
-        while len(group) < 25 or sum(bool(re.search(r"\w", w)) for w in group.split()) < 4:
-            if phrases:
-                group += " " + phrases.pop(0)
-            else:
-                if groups:
-                    group = groups.pop() + " " + group
-                break
-        while len(group) > 180 or len(group.split()) > 26:
-            # Prefer a clause boundary and leave enough context on both sides.
-            cuts = [m.start() for m in re.finditer(" ", group[:181])
-                    if 40 <= m.start() <= len(group) - 40
-                    and 6 <= len(group[:m.start()].split()) <= 24
-                    and len(group[m.end():].split()) >= 6]
-            target = min(130, len(group) // 2)
-            if cuts:
-                cut = min(cuts, key=lambda n: (group[n-1] not in ",;:", abs(n-target)))
-            else:
-                cut = group.rfind(" ", 40, 180)
-                if cut < 0:
-                    cut = 180
-            groups.append(group[:cut].strip())
-            group = group[cut:].strip()
+        if len(group) < 20 and greeting.match(group) and phrases:
+            group += " " + phrases.pop(0)
         groups.append(group)
     return [re.sub(r"\s*(?:[.!?]{2,}|…+)(?=\s|$)", ".", g) for g in groups]
 
@@ -127,8 +109,8 @@ def check_global_duration(text, seconds):
                          f"(minimum global {minimum:.2f} s). Relancez la synthèse.")
 
 
-def assemble(text, output, synthesize, speed=1.0, temperature=.7,
-             comma_pause_ms=120, period_pause_ms=300):
+def assemble(text, output, synthesize, speed=1.0, temperature=.5,
+             comma_pause_ms=120, period_pause_ms=240):
     import soundfile as sf
 
     if not 0 <= comma_pause_ms <= 800 or not 0 <= period_pause_ms <= 1500:
@@ -162,7 +144,14 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.7,
         seconds = sf.info(final).duration
         check_global_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
-        final.replace(output)
+        mastered = tmp / "mastered.wav"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final),
+            "-af", "highpass=f=80,acompressor=threshold=-24dB:knee=2:ratio=3:"
+                   "attack=5:release=50,loudnorm=I=-14:LRA=7:TP=-1",
+            "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(mastered)
+        ], check=True)
+        mastered.replace(output)
 
 
 def main():
@@ -172,10 +161,10 @@ def main():
     parser.add_argument("--text", help="Defaults to UTF-8 stdin")
     parser.add_argument("--voice", default="default_fr")
     parser.add_argument("--style", choices=STYLES, default="warm")
-    parser.add_argument("--temperature", type=float, default=.7)
+    parser.add_argument("--temperature", type=float, default=.5)
     parser.add_argument("--speed", type=float, default=1.)
     parser.add_argument("--comma-pause-ms", type=int, default=120)
-    parser.add_argument("--period-pause-ms", type=int, default=300)
+    parser.add_argument("--period-pause-ms", type=int, default=240)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     text = (args.text or sys.stdin.buffer.read().decode("utf-8")).strip()
@@ -223,7 +212,10 @@ def main():
     def synthesize(group, temp):
         nonlocal temperature
         temperature = temp
+        torch.manual_seed(42)
+        torch.cuda.manual_seed_all(42)
         parts = []
+        group = re.sub(r"[«»\"]", "", group)
         # The boundary type is kept by assemble. A trailing comma alone can
         # prompt the model to continue speaking beyond the supplied words.
         group = re.sub(r"[,;]$", ".", group)
