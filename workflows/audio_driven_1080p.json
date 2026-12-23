@@ -31,16 +31,16 @@
     "model": "Wan2_1-InfiniTetalk-Single_fp16.safetensors"
   }},
   "11": {"class_type": "WanVideoBlockSwap", "inputs": {
-    "blocks_to_swap": 26, "offload_img_emb": false, "offload_txt_emb": false,
-    "use_non_blocking": true, "prefetch_blocks": 1
+    "blocks_to_swap": 0, "offload_img_emb": false, "offload_txt_emb": false,
+    "use_non_blocking": false, "prefetch_blocks": 0
   }},
   "12": {"class_type": "WanVideoLoraSelect", "inputs": {
     "lora": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
-    "strength": 1.0, "low_mem_load": false, "merge_loras": false
+    "strength": 1.0, "low_mem_load": true, "merge_loras": true
   }},
   "13": {"class_type": "WanVideoModelLoader", "inputs": {
     "model": "wan2.1_i2v_480p_14B_bf16.safetensors", "base_precision": "bf16",
-    "quantization": "disabled", "load_device": "offload_device", "attention_mode": "sdpa",
+    "quantization": "fp8_e4m3fn", "load_device": "offload_device", "attention_mode": "sageattn",
     "block_swap_args": ["11", 0], "lora": ["12", 0], "multitalk_model": ["10", 0]
   }},
   "14": {"class_type": "WanVideoSampler", "inputs": {

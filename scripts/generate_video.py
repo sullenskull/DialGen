@@ -237,7 +237,7 @@ def log_workflow(stage):
         original = template.get(key, {}).get("inputs", {})
         for field, value in node["inputs"].items():
             old = original.get(field)
-            if old != value or key in ("4", "6", "8", "9", "14"):
+            if old != value or key in ("4", "6", "8", "9", "11", "12", "13", "14"):
                 change = f"{old!r} -> " if old != value else ""
                 print(f"[API] {key} {node['class_type']}.{field}: {change}{value!r}")
 
@@ -260,7 +260,17 @@ def animate(graph, work, reference, audio, count, fps, stop=None):
     stage["path"] = {"class_type": "PreviewAny", "inputs": {"source": ["15", 1]}}
     print(f"InfiniteTalk: {width}x{height}, {count} frames at {fps} fps")
     log_workflow(stage)
-    submit(stage, stop, work)
+    # The BF16 checkpoint is staged on CPU before conversion. Release the
+    # sampler and cached tensors before submitting any RealESRGAN batches.
+    try:
+        submit(stage, stop, work)
+    finally:
+        try:
+            api("/free", {"unload_models": True, "free_memory": True})
+            print("InfiniteTalk: libération des modèles demandée à ComfyUI")
+        except (URLError, TimeoutError, RuntimeError) as exc:
+            # Keep decoded frames available even if the server went away.
+            print(f"InfiniteTalk: échec de la libération mémoire : {exc}")
     (TEMP / "applied_workflow.json").write_text(json.dumps(stage, indent=2), encoding="utf-8")
     frames = sorted(work.glob("*_infinitetalk_output/frame_*.png"))
     if len(frames) < count or any(p.name != f"frame_{i:05}.png" for i, p in enumerate(frames)):
