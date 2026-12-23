@@ -15,7 +15,7 @@ FADE = RATE * 15 // 1000
 
 def sentences(text):
     # Keep decimals and common French titles intact.
-    parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?,;…])(?:\s+|(?=[^\W\d_]))", text.strip())
+    parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?])(?:\s+|(?=[^\W\d_]))", text.strip())
     for i, part in enumerate(parts, 1):
         if not re.search(r"\w", part):
             raise ValueError(f"Phrase {i} vide ou sans mots.")
@@ -71,10 +71,19 @@ def clean_audio(wav):
 
 def check_duration(text, seconds, label="Audio final"):
     words = sum(bool(re.search(r"\w", w)) for w in text.split())
-    minimum = words * .35 * .70
+    minimum = max(.6, words * .14)
     if not words or seconds <= 0 or seconds < minimum:
         raise ValueError(f"{label} probablement tronqué : {seconds:.2f} s pour {words} mots "
                          f"(minimum {minimum:.2f} s). Relancez la synthèse.")
+
+
+def check_global_duration(text, seconds):
+    words = sum(bool(re.search(r"\w", w)) for w in text.split())
+    expected = words * .35
+    minimum = expected * .65
+    if not words or seconds <= 0 or seconds < minimum:
+        raise ValueError(f"Audio final probablement tronqué : {seconds:.2f} s pour {words} mots "
+                         f"(minimum global {minimum:.2f} s). Relancez la synthèse.")
 
 
 def assemble(text, output, synthesize, speed=1.0, temperature=.7,
@@ -108,7 +117,7 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.7,
                     out.write(np.zeros(RATE * pause // 1000, dtype="int16"))
                 print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons), pause {pause} ms", flush=True)
         seconds = sf.info(final).duration
-        check_duration(text, seconds)
+        check_global_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
         final.replace(output)
 

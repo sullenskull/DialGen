@@ -307,7 +307,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
     progress(0.02, desc="Préparation de la voix")
     yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
     key = (text.strip(), voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms)
-    if not state or state[:-1] != key or not Path(state[-1]).exists():
+    if not state or tuple(state[:-1]) != key or not Path(state[-1]).exists():
         discard_preview(state)
         path, state = speech(*key)
         messages.append("Voix actualisée avec le texte affiché.")
