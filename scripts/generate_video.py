@@ -1,5 +1,7 @@
 """Run Wan InfiniteTalk and RealESRGAN through the local ComfyUI API."""
 import argparse
+import asyncio
+from uuid import uuid4
 from contextlib import contextmanager
 import json
 import math
@@ -84,12 +86,99 @@ def server(log=None):
             child.wait()
 
 
-def submit(graph):
-    job = api("/prompt", {"prompt": graph})["prompt_id"]
+class Stopped(Exception):
+    pass
+
+
+def save_excerpt(work, audio, output, start, count, fps):
+    frames = sorted(work.glob("*_infinitetalk_output/frame_*.png"))
+    end = 0
+    for frame in frames[:count]:
+        if frame.name != f"frame_{end:05}.png":
+            break
+        end += 1
+    if end <= start:
+        print("InfiniteTalk: aucune image exploitable après la coupe.")
+        return
+    folder = frames[0].parent
+    tmp = work / "excerpt.mp4"
+    try:
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-framerate", str(fps),
+            "-start_number", str(start), "-i", str(folder / "frame_%05d.png"),
+            "-i", str(audio), "-map", "0:v", "-map", "1:a", "-t", str((end-start)/fps),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "48000", "-b:a", "256k", "-movflags", "+faststart", str(tmp)
+        ], check=True)
+        tmp.replace(output)
+    except Exception as exc:
+        recovery = output.with_suffix(".frames")
+        shutil.move(folder, recovery)
+        raise RuntimeError(f"Images récupérées dans {recovery}") from exc
+
+
+async def watch_steps(socket, job):
+    import aiohttp
+    async for msg in socket:
+        if msg.type != aiohttp.WSMsgType.TEXT:
+            continue
+        event = msg.json()
+        data = event.get("data") or {}
+        if event.get("type") != "progress" or data.get("prompt_id") != job:
+            continue
+        if str(data.get("node")) == "14":
+            print(f"InfiniteTalk: step {int(data['value'])}", flush=True)
+
+
+def submit(graph, stop=None, work=None):
+    if not work:
+        return wait_for_job(api("/prompt", {"prompt": graph})["prompt_id"], stop, work)
+    return asyncio.run(submit_animation(graph, stop, work))
+
+
+async def submit_animation(graph, stop, work):
+    import aiohttp
+    client = uuid4().hex
+    async with aiohttp.ClientSession() as session:
+        try:
+            socket = await asyncio.wait_for(
+                session.ws_connect("ws://127.0.0.1:8188/ws?clientId=" + client), 4)
+        except (aiohttp.ClientError, TimeoutError):
+            socket = None  # The studio can also read local sampling logs.
+        if stop and stop.exists():
+            raise Stopped
+        job = api("/prompt", {"prompt": graph, "client_id": client})["prompt_id"]
+        watcher = asyncio.create_task(watch_steps(socket, job)) if socket else None
+        try:
+            return await asyncio.to_thread(wait_for_job, job, stop, work)
+        finally:
+            if watcher:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+
+def wait_for_job(job, stop, work):
     start = time.monotonic()
+    cancelling = False
+    saved = 0
     while True:
+        if stop and stop.exists() and not cancelling:
+            api(f"/jobs/{job}/cancel", {})
+            cancelling = True
+        if cancelling:
+            queue = api("/queue")
+            if not any(item[1] == job for key in ("queue_running", "queue_pending")
+                       for item in queue[key]):
+                raise Stopped
+        if work:
+            n = len(list(work.glob("*_infinitetalk_output/frame_*.png")))
+            if n > saved:
+                saved = n
+                print(f"InfiniteTalk: {n} images enregistrées")
         record = api("/history/" + job).get(job)
         if record:
+            if cancelling:
+                raise Stopped
             status = record["status"]
             if status["status_str"] != "success":
                 for event, details in status["messages"]:
@@ -133,7 +222,7 @@ def log_workflow(stage):
                 print(f"[API] {key} {node['class_type']}.{field}: {change}{value!r}")
 
 
-def animate(graph, work, reference, audio, count, fps):
+def animate(graph, work, reference, audio, count, fps, stop=None):
     # Stream each generated window to disk instead of retaining the entire
     # 1080p float tensor alongside the 14B model in system memory.
     stage = {key: value for key, value in graph.items() if int(key) <= 15}
@@ -148,7 +237,7 @@ def animate(graph, work, reference, audio, count, fps):
     stage["path"] = {"class_type": "PreviewAny", "inputs": {"source": ["15", 1]}}
     print(f"InfiniteTalk: {width}x{height}, {count} frames at {fps} fps")
     log_workflow(stage)
-    submit(stage)
+    submit(stage, stop, work)
     (TEMP / "applied_workflow.json").write_text(json.dumps(stage, indent=2), encoding="utf-8")
     frames = sorted(work.glob("*_infinitetalk_output/frame_*.png"))
     if len(frames) < count or any(p.name != f"frame_{i:05}.png" for i, p in enumerate(frames)):
@@ -184,7 +273,7 @@ def upscale(graph, frames, dest):
         yield file
 
 
-def encode(graph, frames, dest, fps):
+def encode(graph, frames, dest, fps, stop=None):
     # Keep RGB lossless until the single distribution encode.
     output = dest / "raw.mp4"
     command = ["ffmpeg", "-v", "error", "-xerror", "-f", "image2pipe", "-framerate", str(fps),
@@ -193,6 +282,8 @@ def encode(graph, frames, dest, fps):
     with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
         try:
             for start in range(0, len(frames), 12):
+                if stop and stop.exists():
+                    raise Stopped
                 batch = frames[start:start + 12]
                 for path in upscale(graph, batch, dest):
                     with path.open("rb") as f:
@@ -203,12 +294,15 @@ def encode(graph, frames, dest, fps):
             encoder.stdin.close()
         if encoder.wait():
             raise RuntimeError("Lossless video encoding failed")
+    if stop and stop.exists():
+        raise Stopped
     output.replace(RAW)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--partial-output", type=Path)
     parser.add_argument("--audio", type=Path)
     video_options(parser)
     facial = RECIPE["facial"]
@@ -238,8 +332,14 @@ def main():
           f"cfg={args.text_cfg}, image strength={1 + 0.3 * restraint}")
     with server(), tempfile.TemporaryDirectory(dir=COMFY / "input") as work, \
             tempfile.TemporaryDirectory(dir=COMFY / "output") as dest:
-        frames = animate(graph, Path(work), reference, analysis, count, fps)
-        encode(graph, frames, Path(dest), fps)
+        stop = args.partial_output.with_suffix(".stop") if args.partial_output else None
+        try:
+            frames = animate(graph, Path(work), reference, analysis, count, fps, stop)
+            encode(graph, frames, Path(dest), fps, stop)
+        except Stopped:
+            save_excerpt(Path(work), audio, args.partial_output, args.preroll_frames, count, fps)
+            print("InfiniteTalk: arrêt confirmé")
+            return
     print(RAW)
 
 
