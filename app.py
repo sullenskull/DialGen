@@ -455,7 +455,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                                        value=sound.get("comma_pause_ms", 120), label="Pause aux virgules (ms)",
                                        info="Virgules et points-virgules entre les blocs.")
             period_pause_ms = gr.Slider(0, 1500, step=50, precision=0, visible=studio,
-                                        value=sound.get("period_pause_ms", 240), label="Pause aux points (ms)",
+                                        value=sound.get("period_pause_ms", 180), label="Pause aux points (ms)",
                                         info="Points, exclamations et questions entre les blocs.")
 
             def voice_controls(v, rate):

@@ -3,7 +3,6 @@ import argparse
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 
@@ -11,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
-CROSSFADE = RATE * 30 // 1000
+FADE = RATE * 15 // 1000
 
 
 def sentences(text):
@@ -28,33 +27,13 @@ def sentences(text):
 def blocks(text):
     phrases = sentences(" ".join(text.split()))
     groups = []
+    greeting = re.compile(r"^(?:bonjour|bonsoir|salut|coucou|hey|hello)\b", re.I)
     while phrases:
         group = phrases.pop(0)
-        count = 1
-        while phrases and count < 3:
-            candidate = group + " " + phrases[0]
-            if len(candidate) > 280 and (len(group) >= 200 or count >= 2):
-                break
-            group = candidate
-            phrases.pop(0)
-            count += 1
+        if len(group) < 20 and greeting.match(group) and phrases:
+            group += " " + phrases.pop(0)
         groups.append(group)
     return [re.sub(r"\s*(?:[.!?]{2,}|…+)(?=\s|$)", ".", g) for g in groups]
-
-
-def expressive_markup(text):
-    parts = sentences(text)
-    keywords = re.compile(
-        r"\b(?:charlotte|sabio|fondatrice|incroyable|unique|vraiment|simple|"
-        r"facile|nouvelle|nouveau|votre|vous)\b", re.I)
-    marked = []
-    for i, part in enumerate(parts):
-        if i and (len(parts[i-1]) > 160
-                  or re.match(r"^(?:mais|alors|ensuite|après|puis|et|moi)\b", part, re.I)):
-            part = "[breath] " + part
-        part = keywords.sub(lambda match: f"<strong>{match.group(0)}</strong>", part, count=2)
-        marked.append(part)
-    return " ".join(marked)
 
 
 def clean_audio(wav):
@@ -64,20 +43,19 @@ def clean_audio(wav):
         raise ValueError("audio vide ou silencieux")
     if wav.size < RATE * .35:
         raise ValueError("audio inférieur à 0,35 s")
-    return wav.copy()
+    wav = wav.copy()
+    ramp = np.linspace(0, 1, FADE, dtype=np.float32)
+    wav[:FADE] *= ramp
+    wav[-FADE:] *= ramp[::-1]
+    return wav
 
 
-def crossfade(left, right):
+def join_with_pause(left, right, pause):
     import numpy as np
 
-    size = min(CROSSFADE, len(left), len(right))
-    if not size:
+    if not pause:
         return np.concatenate((left, right))
-    fade_out = np.linspace(1, 0, size, dtype=np.float32)
-    fade_in = np.linspace(0, 1, size, dtype=np.float32)
-    return np.concatenate((left[:-size],
-                           left[-size:] * fade_out + right[:size] * fade_in,
-                           right[size:]))
+    return np.concatenate((left, np.zeros(pause, dtype=np.float32), right))
 
 
 def check_duration(text, seconds, label="Audio final"):
@@ -98,7 +76,7 @@ def check_global_duration(text, seconds):
 
 
 def assemble(text, output, synthesize, speed=1.0, temperature=.5,
-             comma_pause_ms=120, period_pause_ms=240):
+             comma_pause_ms=120, period_pause_ms=180):
     import soundfile as sf
 
     if not 0 <= comma_pause_ms <= 800 or not 0 <= period_pause_ms <= 1500:
@@ -108,13 +86,13 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.5,
         tmp = Path(directory)
         final = tmp / "joined.wav"
         joined = None
-        for i, paragraph in enumerate(phrases, 1):
+        for i, sentence in enumerate(phrases, 1):
             label = f"Bloc {i}/{len(phrases)}"
             for attempt in range(3):
                 temp = min(1., temperature + .15 * attempt)
                 try:
-                    data = clean_audio(synthesize(paragraph, temp))
-                    check_duration(paragraph, len(data) * max(1., speed) / RATE, label)
+                    data = clean_audio(synthesize(sentence, temp))
+                    check_duration(sentence, len(data) * max(1., speed) / RATE, label)
                     break
                 except ValueError as exc:
                     print(f"{label} · essai {attempt+1} à {temp:.2f} : {exc}", flush=True)
@@ -123,20 +101,13 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.5,
             if joined is None:
                 joined = data
             else:
-                joined = crossfade(joined, data)
+                joined = join_with_pause(joined, data, RATE * period_pause_ms // 1000)
             print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons)", flush=True)
         sf.write(final, joined, RATE, subtype="PCM_16")
         seconds = sf.info(final).duration
         check_global_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
-        mastered = tmp / "mastered.wav"
-        subprocess.run([
-            "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final),
-            "-af", "highpass=f=80,acompressor=threshold=-24dB:knee=2:ratio=3:"
-                   "attack=5:release=50,loudnorm=I=-14:LRA=7:TP=-1",
-            "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(mastered)
-        ], check=True)
-        mastered.replace(output)
+        final.replace(output)
 
 
 def main():
@@ -149,7 +120,7 @@ def main():
     parser.add_argument("--temperature", type=float, default=.5)
     parser.add_argument("--speed", type=float, default=1.)
     parser.add_argument("--comma-pause-ms", type=int, default=120)
-    parser.add_argument("--period-pause-ms", type=int, default=240)
+    parser.add_argument("--period-pause-ms", type=int, default=180)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     text = (args.text or sys.stdin.buffer.read().decode("utf-8")).strip()
@@ -200,8 +171,8 @@ def main():
         torch.manual_seed(42)
         torch.cuda.manual_seed_all(42)
         parts = []
+        group = re.sub(r"\[breath\]|</?strong>", "", group, flags=re.I)
         group = re.sub(r"[«»\"]", "", group)
-        group = expressive_markup(group)
         # The boundary type is kept by assemble. A trailing comma alone can
         # prompt the model to continue speaking beyond the supplied words.
         group = re.sub(r"[,;]$", ".", group)
@@ -210,16 +181,7 @@ def main():
         elif args.style == "calm":
             group = group.replace(" !", ".").replace("!", ".")
         options = dict(speed=args.speed, text_frontend=False)
-        instruction = {
-            "warm": "Parle avec un ton chaleureux, souriant et naturel, avec de vraies respirations, "
-                    "des pauses expressives et un rythme vivant de créatrice de contenu.",
-            "bright": "Parle avec un ton dynamique, enthousiaste et naturel, avec de vraies respirations, "
-                      "des pauses expressives et un rythme vivant de créatrice de contenu.",
-            "calm": "Parle avec un ton posé, calme et naturel, avec de vraies respirations, "
-                    "des pauses expressives et un rythme vivant de créatrice de contenu.",
-        }[args.style]
-        instruct_text = f"{prompt_text} {instruction}".strip() if prompt_text else instruction
-        stream = engine.inference_instruct2(group, instruct_text, prompt, **options)
+        stream = engine.inference_zero_shot(group, prompt_text, prompt, **options)
         for result in stream:
             parts.append(result["tts_speech"].detach().float().cpu().flatten())
         if not parts or not any(p.numel() for p in parts):
