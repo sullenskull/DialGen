@@ -1,5 +1,6 @@
 """Batch EN → FR dubbing. Kokoro is local. Edge sends French text to Microsoft."""
 import argparse
+import asyncio
 from collections import Counter
 from functools import cache
 import json
@@ -21,12 +22,28 @@ MODELS = ROOT / "models"
 FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
 AUDIO = RECIPE["audio"]
 EDGE_VOICES = (
+    "fr-FR-YvetteNeural",
+    "fr-CA-SylvieNeural",
     "fr-FR-VivienneMultilingualNeural",
     "fr-FR-DeniseNeural",
     "fr-FR-EloiseNeural",
     "fr-BE-CharlineNeural",
     "fr-CH-ArianeNeural",
 )
+
+
+def edge_catalog():
+    """Resolve the current service names without sending any user text."""
+    import edge_tts
+
+    async def fetch():
+        return await asyncio.wait_for(edge_tts.list_voices(), timeout=6)
+
+    try:
+        rows = asyncio.run(fetch())
+    except Exception as exc:
+        raise RuntimeError("Catalogue Edge inaccessible. Réessayez ou choisissez Kokoro.") from exc
+    return {row["ShortName"]: row["Name"] for row in rows if row["ShortName"] in EDGE_VOICES}
 
 
 @cache
@@ -195,13 +212,18 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
     if engine == "edge":
         import edge_tts
 
+        name = edge_catalog().get(voice)
+        if not name:
+            raise ValueError(f"{voice} indisponible chez Edge. Sélectionnez une autre voix.")
         if dynamic:
             text = oral_style(text)
 
         rate = f"{round((speed - 1) * 100):+d}%"
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             mp3 = Path(tmp) / "edge.mp3"
-            edge_tts.Communicate(text, voice, rate=rate, pitch=f"{int(pitch):+d}Hz").save_sync(str(mp3))
+            request = edge_tts.Communicate(text, voice=name, rate=rate, pitch=f"{int(pitch):+d}Hz")
+            print(f"Edge · {voice} · {rate} · {int(pitch):+d}Hz")
+            request.save_sync(str(mp3))
             convert(mp3, dest, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le")
     else:
         synthesize_kokoro(text, voice, speed, dest)

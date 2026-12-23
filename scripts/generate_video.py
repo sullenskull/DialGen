@@ -64,8 +64,50 @@ def duration(audio):
         return f.getnframes() / f.getframerate()
 
 
+# ComfyUI doesn't inject missing optional defaults into API prompts.
+# In particular init_blockswap passes an absent VACE count through as None.
+WAN_DEFAULTS = {
+    "WanVideoBlockSwap": {
+        "blocks_to_swap": 0, "vace_blocks_to_swap": 0, "prefetch_blocks": 0,
+        "offload_img_emb": False, "offload_txt_emb": False,
+        "use_non_blocking": False, "block_swap_debug": False,
+    },
+    "WanVideoSampler": {
+        "steps": 6, "seed": 42, "cfg": 1.15, "shift": 11.0,
+        "start_step": 0, "end_step": -1, "riflex_freq_index": 0,
+        "denoise_strength": 1.0, "batched_cfg": False,
+        "force_offload": True, "add_noise_to_samples": False,
+    },
+}
+
+
+def validate_wan_inputs(graph, *, log=False):
+    for node_id, node in graph.items():
+        kind = node["class_type"]
+        if kind not in WAN_DEFAULTS:
+            continue
+        inputs = node["inputs"]
+        for key, default in WAN_DEFAULTS[kind].items():
+            if inputs.get(key) is None:
+                inputs[key] = default
+            value = inputs[key]
+            if isinstance(default, float):
+                valid = type(value) in (float, int) and math.isfinite(value)
+            else:
+                valid = type(value) is type(default)
+            if not valid:
+                raise ValueError(f"{kind}.{key}: invalid value {value!r}")
+        for key, value in inputs.items():
+            if value is None or (isinstance(value, list) and None in value):
+                raise ValueError(f"{kind}.{key}: null input")
+        if log:
+            print(f"InfiniteTalk: {node_id} {kind} inputs={json.dumps(inputs, allow_nan=False)}", flush=True)
+
+
 def api(endpoint, payload=None):
-    data = json.dumps(payload).encode() if payload is not None else None
+    if endpoint == "/prompt":
+        validate_wan_inputs(payload["prompt"], log=True)
+    data = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
     request = Request(API + endpoint, data, {"Content-Type": "application/json"})
     try:
         with local_open(request, timeout=60) as response:

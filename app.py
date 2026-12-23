@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import gradio as gr
 import process_audio as audio
-from generate_video import GRAPH, server, trim_frames, window_plan
+from generate_video import GRAPH, server, trim_frames, validate_wan_inputs, window_plan
 from recipe import RECIPE, EXPORT
 
 CONFIG = ROOT / "config/recipe.json"
@@ -43,8 +43,20 @@ PRESETS = [
     ("Paysage · 16:9 · 1920 × 1080", "landscape"),
 ]
 VOICES = [(f"Kokoro · {v} (local)", v) for v in audio.local_voices()]
-VOICES += [(f"Edge · {v} (en ligne)", v) for v in audio.EDGE_VOICES]
-
+initial_voice = RECIPE["audio"]["voice"]
+voice_info = "Kokoro reste local. Edge envoie le texte français à Microsoft."
+edge_choices = audio.EDGE_VOICES
+if initial_voice in edge_choices:
+    try:
+        catalog = audio.edge_catalog()
+        edge_choices = [v for v in edge_choices if v in catalog]
+        if initial_voice not in edge_choices:
+            fallback = edge_choices[0] if edge_choices else VOICES[0][1]
+            voice_info += f" {initial_voice} indisponible. {fallback} présélectionnée pour cette session."
+            initial_voice = fallback
+    except RuntimeError as exc:
+        voice_info += f" {exc}"
+VOICES += [(f"Edge · {v} (en ligne)", v) for v in edge_choices]
 
 
 def workspace():
@@ -65,9 +77,23 @@ def speech(text, voice, speed, pitch, dynamic):
     if not text or not text.strip():
         raise gr.Error("Saisissez ou traduisez le texte français.")
     folder = workspace()
-    audio.synthesize(text.strip(), voice, speed, folder, pitch, dynamic)
-    path = str(folder / "translated_speech_fr.wav")
+    try:
+        audio.synthesize(text.strip(), voice, speed, folder, pitch, dynamic)
+    except (ValueError, RuntimeError) as exc:
+        raise gr.Error(str(exc)) from exc
+    wav = folder / "translated_speech_fr.wav"
+    path = str(wav.rename(folder / f"{voice}_{folder.name}.wav"))
     return path, (text.strip(), voice, speed, pitch, dynamic, path)
+
+
+def voice_preview(path, voice):
+    return gr.update(value=path, label=f"Voix française · {voice}")
+
+
+def refresh_voice(text, voice, speed, pitch, dynamic, progress=gr.Progress()):
+    progress(0.1, desc=f"Synthèse · {voice}")
+    path, state = speech(text, voice, speed, pitch, dynamic)
+    return voice_preview(path, voice), state
 
 
 def translate(source, voice, speed, pitch, dynamic, progress=gr.Progress()):
@@ -84,7 +110,8 @@ def translate(source, voice, speed, pitch, dynamic, progress=gr.Progress()):
     progress(0.55, desc="Traduction locale · Ollama ou Argos")
     french = audio.translate(english)
     progress(0.85, desc=f"Synthèse française · {audio.engine_for(voice).title()}")
-    return french, *speech(french, voice, speed, pitch, dynamic)
+    path, state = speech(french, voice, speed, pitch, dynamic)
+    return french, voice_preview(path, voice), state
 
 
 def save_recipe(voice, speed, pitch, dynamic, seconds, full, preset, lip, motion, cfg, trim, positive, negative):
@@ -267,11 +294,12 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, seconds
     messages.append(f"Coupe vidéo · {frames} images ({frames/25:.2f} s) · son conservé dès 00:00")
     common = ["--preset", preset, "--audio", wav, "--preroll-frames", frames]
     if partial.with_suffix(".stop").exists():
-        yield messages[0], None, None, path, state, meter(2, "Arrêté avant animation"), ""
+        yield messages[0], None, None, voice_preview(path, voice), state, meter(2, "Arrêté avant animation"), ""
         return
     with wave.open(str(wav)) as src:
         count = math.ceil(src.getnframes() * 25 / src.getframerate()) + frames
     graph = json.loads(GRAPH.read_text(encoding="utf-8"))
+    validate_wan_inputs(graph)
     settings = graph["6"]["inputs"]
     window, windows = window_plan(settings, count)
     stride = window - settings["motion_frame"]
@@ -295,7 +323,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, seconds
             clock.begin("export")
         progress(fraction, desc=label)
         messages.append(label)
-        yield "\n".join(messages[-10:]), None, None, path, state, meter(round(fraction*100), label), ""
+        yield "\n".join(messages[-10:]), None, None, voice_preview(path, voice), state, meter(round(fraction*100), label), ""
         stopped = False
         for line in run_script(script, args):
             messages.append(line)
@@ -340,11 +368,11 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, seconds
         if stopped:
             result = str(partial) if partial.exists() else None
             info = "Extrait disponible en résolution native" if result else "Aucune image décodée après la coupe"
-            yield "\n".join(messages[-10:]), result, result, path, state, meter(round(fraction*100), "Arrêté"), info
+            yield "\n".join(messages[-10:]), result, result, voice_preview(path, voice), state, meter(round(fraction*100), "Arrêté"), info
             return
     result = str(OUT / filename)
     progress(1, desc="Export terminé")
-    yield "\n".join(messages[-9:] + [filename]), result, result, path, state, meter(100, "Terminé"), ""
+    yield "\n".join(messages[-9:] + [filename]), result, result, voice_preview(path, voice), state, meter(100, "Terminé"), ""
 
 
 def select_photo(evt: gr.SelectData):
@@ -383,13 +411,13 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                                 sources=["upload"], file_types=["image"], interactive=True,
                                 columns=4, rows=1, height=170, object_fit="contain", allow_preview=True)
             selected = gr.Markdown("La première photo est utilisée par défaut.")
-            voice = gr.Dropdown(VOICES, value=sound["voice"], label="Voix française",
-                                info="Kokoro reste local. Edge envoie le texte français à Microsoft.")
+            voice = gr.Dropdown(VOICES, value=initial_voice, label="Voix française",
+                                filterable=False, info=voice_info)
             speed = gr.Slider(0.8, 1.3, value=sound["speech_rate"], step=0.01, label="Vitesse de parole")
             pitch = gr.Slider(-15, 20, step=1, value=sound.get("pitch_hz", 4),
-                              label="Variation de ton / Intonation (Hz)", visible=sound["voice"] in audio.EDGE_VOICES,
+                              label="Variation de ton / Intonation (Hz)", visible=initial_voice in audio.EDGE_VOICES,
                               info="Edge · décalage global de la hauteur de voix")
-            dynamic = gr.Checkbox(visible=sound["voice"] in audio.EDGE_VOICES,
+            dynamic = gr.Checkbox(visible=initial_voice in audio.EDGE_VOICES,
                                   value=sound.get("dynamic_style", False), label="Style oral dynamique",
                                   info="Adapte la ponctuation pour la lecture sans modifier le texte affiché.")
             def show_edge_controls(v):
@@ -400,8 +428,10 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             translate_btn = gr.Button("1. Traduire & Générer l'Audio FR", variant="primary", elem_id="translate")
             text = gr.Textbox(label="Traduction française · modifiable", lines=5,
                               placeholder="Corrigez la traduction ou saisissez directement votre texte.")
-            replay = gr.Button("Actualiser la voix après modification")
+            replay = gr.Button("Actualiser avec la voix sélectionnée · sans retraduire")
             french = gr.Audio(label="Écouter la voix française", interactive=False)
+            voice.input(lambda v: (gr.update(value=None, label=f"À actualiser · {v}"), None),
+                        voice, [french, state], queue=False)
         with gr.Column(min_width=320, elem_classes="panel"):
             gr.Markdown("## 02 &nbsp; Réglages du portrait")
             seconds = gr.Slider(2, 60, step=1, value=EXPORT["test_seconds"], label="Durée du rendu (secondes)",
@@ -438,7 +468,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
     photos.select(select_photo, outputs=[active, selected], queue=False)
     full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
     translate_btn.click(translate, [source, *vocal], [text, french, state], **shared)
-    replay.click(speech, [text, *vocal], [french, state], **shared)
+    replay.click(refresh_voice, [text, *vocal], [french, state], **shared)
     save.click(save_recipe, settings, saved)
     rendering = generate.click(render, [photos, active, text, state, *settings],
                    [logs, video, download, french, state, bar, stop_info, timing, timer],
