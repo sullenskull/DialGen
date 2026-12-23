@@ -8,6 +8,9 @@ from starlette.exceptions import StarletteDeprecationWarning
 warnings.filterwarnings("ignore", category=StarletteDeprecationWarning)
 
 import json
+import math
+from collections import deque
+from statistics import median
 import os
 from pathlib import Path
 import re
@@ -26,7 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import gradio as gr
 import process_audio as audio
-from generate_video import server
+from generate_video import GRAPH, server
 from recipe import RECIPE, EXPORT
 
 CONFIG = ROOT / "config/recipe.json"
@@ -136,8 +139,91 @@ def run_script(name, args):
             time.sleep(1)
 
 
+active_stops = {}
+clocks = {}
+
+
+def minutes(seconds):
+    m, s = divmod(int(seconds), 60)
+    return f"{m:02}:{s:02}"
+
+
+class RenderClock:
+    def __init__(self):
+        self.started = self.last = time.monotonic()
+        self.samples = deque(maxlen=6)
+        self.phase = None
+        self.deadline = None
+
+    def begin(self, phase):
+        self.phase = phase
+        self.last = time.monotonic()
+        self.done = 0
+        self.samples.clear()
+
+    def observe(self, done, total, tail=0):
+        if done <= self.done or done > total:
+            return
+        now = time.monotonic()
+        interval = (now - self.last) / (done - self.done)
+        if interval < .1 and done < total:
+            return
+        self.samples.append(interval)
+        self.last, self.done = now, done
+        self.deadline = now + median(self.samples) * (total - done + tail)
+
+    def display(self, final=None):
+        now = time.monotonic()
+        elapsed = now - self.started
+        if final:
+            return f"**{final} en {minutes(elapsed)}** ({elapsed:.1f} s)"
+        eta = "Calcul en cours"
+        if self.deadline is not None:
+            eta = minutes(math.ceil(self.deadline - now)) if self.deadline > now else "Réévaluation…"
+        return f"Temps écoulé **{minutes(elapsed)}** · Temps restant estimé **{eta}**"
+
+
+def tick(request: gr.Request):
+    clock = clocks.get(request.session_hash)
+    return clock.display() if clock else gr.skip()
+
+
+def stop_render(request: gr.Request):
+    marker = active_stops.get(request.session_hash)
+    if marker is None:
+        return "Aucun calcul à arrêter. Un export final déjà lancé se termine normalement."
+    marker.touch()
+    return "Arrêt demandé · récupération des images disponibles…"
+
+
+def meter(percent, label):
+    return (f'<strong>{percent} % · {label}</strong>'
+            f'<progress style="width:100%;accent-color:#59e5c4" max="100" value="{percent}"></progress>')
+
+
 def render(images, index, text, state, voice, speed, seconds, full, preset, lip, motion,
-           cfg, trim, positive, negative, progress=gr.Progress()):
+           cfg, trim, positive, negative, request: gr.Request, progress=gr.Progress()):
+    session = request.session_hash
+    partial = OUT / f"extrait_{uuid4().hex[:12]}.mp4"
+    marker = partial.with_suffix(".stop")
+    active_stops[session] = marker
+    clock = clocks[session] = RenderClock()
+    try:
+        first = True
+        for row in render_job(images, index, text, state, voice, speed, seconds, full, preset,
+                              lip, motion, cfg, trim, positive, negative, progress, partial, session):
+            yield (*row, clock.display(), gr.Timer(1, active=True) if first else gr.skip())
+            first = False
+        final = "✅ Terminé" if clock.phase == "export" else "Arrêté"
+        yield (*([gr.skip()] * 7), clock.display(final), gr.Timer(1, active=False))
+    finally:
+        clocks.pop(session, None)
+        active_stops.pop(session, None)
+        marker.unlink(missing_ok=True)
+
+
+def render_job(images, index, text, state, voice, speed, seconds, full, preset, lip, motion,
+               cfg, trim, positive, negative, progress, partial, session):
     if not images:
         raise gr.Error("Ajoutez une photo de référence.")
     index = int(index or 0)
@@ -146,6 +232,7 @@ def render(images, index, text, state, voice, speed, seconds, full, preset, lip,
     photo = Path(images[index][0])
     messages = [f"Portrait {index + 1} · {preset} · 25 i/s"]
     progress(0.02, desc="Préparation de la voix")
+    yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
     if not state or state[:3] != (text.strip(), voice, speed) or not Path(state[3]).exists():
         path, state = speech(text, voice, speed)
         messages.append("Voix actualisée avec le texte affiché.")
@@ -154,7 +241,23 @@ def render(images, index, text, state, voice, speed, seconds, full, preset, lip,
     wav = cut_audio(path, seconds, full)
     frames = round(trim * 25)
     common = ["--preset", preset, "--audio", wav, "--preroll-frames", frames]
-    generation = [*common, "--image", photo, "--motion-scale", motion,
+    if partial.with_suffix(".stop").exists():
+        yield messages[0], None, None, path, state, meter(2, "Arrêté avant animation"), ""
+        return
+    with wave.open(str(wav)) as src:
+        count = math.ceil(src.getnframes() * 25 / src.getframerate()) + frames
+    graph = json.loads(GRAPH.read_text(encoding="utf-8"))
+    settings = graph["6"]["inputs"]
+    window = settings["frame_window_size"]
+    stride = window - settings["motion_frame"]
+    windows = 1 + math.ceil(max(0, count - window) / stride)
+    steps_per_window = graph["14"]["inputs"]["steps"]
+    total_steps = windows * steps_per_window
+    clock = clocks[session]
+    clock.begin("animation")
+    animation_end = clock.last
+    live_steps = False
+    generation = [*common, "--partial-output", partial, "--image", photo, "--motion-scale", motion,
                   "--lip-sync-weight", lip, "--text-cfg", cfg,
                   "--positive-prompt=" + positive, "--negative-prompt=" + negative]
     filename = f"dialgen_{preset}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}.mp4"
@@ -163,18 +266,59 @@ def render(images, index, text, state, voice, speed, seconds, full, preset, lip,
         ("export_final.py", [*common, "--output-name", filename], 0.94, "Encodage et contrôle 1080p"),
     ]
     for script, args, fraction, label in steps:
+        if script == "export_final.py":
+            active_stops.pop(session, None)
+            clock.begin("export")
         progress(fraction, desc=label)
         messages.append(label)
-        yield "\n".join(messages[-10:]), None, None, path, state
+        yield "\n".join(messages[-10:]), None, None, path, state, meter(round(fraction*100), label), ""
+        stopped = False
         for line in run_script(script, args):
             messages.append(line)
+            sample = re.search(r"Sampling audio indices (\d+)-.*?\|\s*(\d+)/(\d+)", line)
+            saved_frames = re.match(r"InfiniteTalk: (\d+) images", line)
+            event = re.match(r"InfiniteTalk: step (\d+)", line)
+            if event and clock.phase == "animation":
+                live_steps = True
+                done = min(total_steps, int(event[1]))
+                clock.observe(done, total_steps, total_steps * .24 / .66)
+                fraction = max(fraction, .10 + .66 * done / total_steps)
+                label = f"Animation · étape {done}/{total_steps}"
+            if sample and not live_steps and clock.phase == "animation":
+                start, done, total = map(int, sample.groups())
+                step = start // stride
+                clock.observe(step * total + done, windows * total, windows * total * .24 / .66)
+                fraction = max(fraction, min(.76, .10 + .66 * (step + done / total) / windows))
+                label = f"Animation · séquence {step+1}/{windows}"
+            if saved_frames:
+                saved_count = min(count, int(saved_frames[1]))
+                if saved_count == count and clock.phase == "animation":
+                    clock.begin("upscale")
+                fraction = max(fraction, .10 + .66 * saved_count / count)
+                label = f"Animation · {max(0,saved_count-frames)/25:.2f} s disponibles"
+            if line == "InfiniteTalk: arrêt confirmé":
+                stopped = True
             if line.startswith("RealESRGAN:"):
                 done, total = map(int, line.split()[-1].split("/"))
-                progress(0.76 + 0.17 * done / total, desc="Agrandissement · RealESRGAN")
-            yield "\n".join(messages[-10:]), gr.skip(), gr.skip(), gr.skip(), gr.skip()
+                if clock.phase != "upscale":
+                    clock.begin("upscale")
+                    clock.last = animation_end
+                clock.observe(done, total, total * .07 / .17)
+                fraction = 0.76 + 0.17 * done / total
+                label = "Agrandissement · RealESRGAN"
+            progress(fraction, desc=label)
+            if clock.phase == "animation":
+                animation_end = time.monotonic()
+            yield ("\n".join(messages[-10:]), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+                   meter(round(fraction*100), label), gr.skip())
+        if stopped:
+            result = str(partial) if partial.exists() else None
+            info = "Extrait disponible en résolution native" if result else "Aucune image décodée après la coupe"
+            yield "\n".join(messages[-10:]), result, result, path, state, meter(round(fraction*100), "Arrêté"), info
+            return
     result = str(OUT / filename)
     progress(1, desc="Export terminé")
-    yield "\n".join(messages[-9:] + [filename]), result, result, path, state
+    yield "\n".join(messages[-9:] + [filename]), result, result, path, state, meter(100, "Terminé"), ""
 
 
 def select_photo(evt: gr.SelectData):
@@ -240,9 +384,15 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
         with gr.Column(min_width=320, elem_classes="panel"):
             gr.Markdown("## 03 &nbsp; Rendu et export")
             generate = gr.Button("2. Générer la Vidéo 1080p (Image + Son)", variant="primary", elem_id="generate")
-            gr.Markdown("Le texte affiché et les réglages actuels seront utilisés. Le calcul peut prendre plusieurs minutes.")
+            bar = gr.HTML(meter(0, "En attente"))
+            timing = gr.Markdown("Temps écoulé **00:00** · Temps restant estimé **—**")
+            timer = gr.Timer(1, active=False)
+            timer.tick(tick, outputs=timing, queue=False, show_progress="hidden")
+            stop_btn = gr.Button("Arrêter et garder l’extrait", variant="stop")
+            stop_info = gr.Markdown()
+            gr.Markdown("Progression estimée. Extrait avec son disponible après la première séquence décodée, avant agrandissement.")
             logs = gr.Textbox(label="Journal en direct", lines=7, interactive=False, elem_id="journal")
-            video = gr.Video(label="Aperçu final · 1080p", interactive=False, height=520, elem_id="screen")
+            video = gr.Video(label="Vidéo finale ou extrait", interactive=False, height=520, elem_id="screen")
             download = gr.DownloadButton("Télécharger le MP4", value=None)
     settings = [voice, speed, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
     source.change(lambda f: (preview(f), "", None, None), source, [original, text, french, state])
@@ -252,8 +402,12 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
     translate_btn.click(translate, [source, voice, speed], [text, french, state], **shared)
     replay.click(speech, [text, voice, speed], [french, state], **shared)
     save.click(save_recipe, settings, saved)
-    generate.click(render, [photos, active, text, state, *settings],
-                   [logs, video, download, french, state], **shared)
+    rendering = generate.click(render, [photos, active, text, state, *settings],
+                   [logs, video, download, french, state, bar, stop_info, timing, timer],
+                   show_progress="hidden", **shared)
+    rendering.failure(lambda: (gr.Timer(1, active=False), "Rendu interrompu sur erreur"),
+                      outputs=[timer, timing], queue=False)
+    stop_btn.click(stop_render, outputs=stop_info, queue=False, show_progress="hidden")
 
 
 if __name__ == "__main__":
