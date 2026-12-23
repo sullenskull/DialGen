@@ -1,5 +1,7 @@
 {
   "audio": {
+    "style": "warm",
+    "temperature": 0.7,
     "tts_engine": "kokoro",
     "voice": "ff_siwis",
     "speech_rate": 1.0

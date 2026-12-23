@@ -8,3 +8,8 @@ __pycache__/
 /output/*
 !/output/.gitkeep
 /[Rr]eferences/
+venv_tts/
+/assets/voices/*
+!/assets/voices/default_fr.wav
+!/assets/voices/default_fr.txt
+!/assets/voices/README.md

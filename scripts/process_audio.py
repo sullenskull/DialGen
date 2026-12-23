@@ -21,6 +21,18 @@ OUT = ROOT / "output" / "temp"
 MODELS = ROOT / "models"
 FORMATS = {".mp4", ".mov", ".mkv", ".mp3", ".wav"}
 AUDIO = RECIPE["audio"]
+VOICE_DIR = ROOT / "assets/voices"
+TTS_PYTHON = ROOT / "venv_tts/Scripts/python.exe"
+STYLES = [("Chaleureux et naturel (Reels)", "warm"), ("Dynamique et enthousiaste", "bright"),
+          ("Posé et professionnel", "calm")]
+
+
+def expressive_voices():
+    return tuple("expressive:" + wav.stem for wav in sorted(
+        VOICE_DIR.glob("*.wav"), key=lambda p: (p.stem != "default_fr", p.name.casefold()))
+        if wav.is_file() and wav.resolve().parent == VOICE_DIR.resolve())
+
+
 EDGE_VOICES = (
     "fr-FR-YvetteNeural",
     "fr-CA-SylvieNeural",
@@ -53,6 +65,8 @@ def local_voices():
 
 
 def engine_for(voice):
+    if voice in expressive_voices():
+        return "expressive"
     if voice in EDGE_VOICES:
         return "edge"
     if voice in local_voices():
@@ -204,12 +218,31 @@ def oral_style(text):
 
 
 def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
-               dynamic=AUDIO.get("dynamic_style", False)):
+               dynamic=AUDIO.get("dynamic_style", False), style=AUDIO.get("style", "warm"),
+               temperature=AUDIO.get("temperature", .7)):
     if not text.strip():
         raise ValueError("Empty translation")
     dest = work / "translated_speech_fr.wav"
     engine = engine_for(voice)
-    if engine == "edge":
+    if engine == "expressive":
+        if not TTS_PYTHON.is_file():
+            raise RuntimeError("Environnement venv_tts absent.")
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        env["VIRTUAL_ENV"] = str(TTS_PYTHON.parents[1])
+        # Do not let the parent torch DLLs override the worker's CUDA libraries.
+        paths = [p for p in env["PATH"].split(os.pathsep)
+                 if p and not Path(p).is_relative_to(ROOT / "venv")]
+        env["PATH"] = os.pathsep.join([str(TTS_PYTHON.parent), *paths])
+        result = subprocess.run([
+            str(TTS_PYTHON), "-I", "-X", "utf8", str(ROOT / "scripts/tts_expressive.py"),
+            "--voice", voice.split(":", 1)[1], "--style", style,
+            "--temperature", str(temperature), "--speed", str(speed), "--output", str(dest.resolve())
+        ], cwd=ROOT, env=env, input=text.encode("utf-8"), stderr=subprocess.PIPE)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-1400:])
+    elif engine == "edge":
         import edge_tts
 
         name = edge_catalog().get(voice)
@@ -233,7 +266,7 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
     print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
 
 
-def process(source, folder, voice, speed):
+def process(source, folder, voice, speed, style, temperature):
     print("Source:", source)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
@@ -241,7 +274,7 @@ def process(source, folder, voice, speed):
         print("EN:", english)
         french = translate(english)
         print("FR:", french)
-        synthesize(french, voice, speed, work)
+        synthesize(french, voice, speed, work, style=style, temperature=temperature)
         folder.mkdir(exist_ok=True)
         for file in work.iterdir():
             file.replace(folder / file.name)
@@ -255,18 +288,24 @@ def main():
     group.add_argument("--input-dir", type=Path)
     parser.add_argument("--source-lang", choices=["en"], default="en")
     parser.add_argument("--target-lang", choices=["fr"], default="fr")
-    parser.add_argument("--tts-engine", choices=["kokoro", "edge"])
-    parser.add_argument("--voice", choices=local_voices() + EDGE_VOICES)
+    parser.add_argument("--tts-engine", choices=["kokoro", "edge", "expressive"])
+    parser.add_argument("--voice", choices=expressive_voices() + local_voices() + EDGE_VOICES)
     parser.add_argument("--speech-rate", type=float, default=AUDIO["speech_rate"])
+    parser.add_argument("--style", choices=[key for _, key in STYLES], default=AUDIO.get("style", "warm"))
+    parser.add_argument("--temperature", type=float, default=AUDIO.get("temperature", .7))
     args = parser.parse_args()
     if not 0.5 <= args.speech_rate <= 2:
         parser.error("Use a speech rate between 0.5 and 2")
     if not args.voice:
         args.voice = AUDIO["voice"]
         if args.tts_engine and args.tts_engine != engine_for(args.voice):
-            args.voice = EDGE_VOICES[0] if args.tts_engine == "edge" else "ff_siwis"
+            args.voice = {"edge": EDGE_VOICES[0], "kokoro": "ff_siwis",
+                          "expressive": "expressive:default_fr"}[args.tts_engine]
     if args.tts_engine and args.tts_engine != engine_for(args.voice):
         parser.error("Voice and TTS engine do not match")
+    if engine_for(args.voice) == "expressive" and not (
+            .85 <= args.speech_rate <= 1.25 and .3 <= args.temperature <= 1):
+        parser.error("Expected speed 0.85–1.25 and temperature 0.3–1.0")
     if args.input_dir and not args.input_dir.is_dir():
         parser.error("Input directory does not exist")
     paths = [args.input] if args.input else sorted(args.input_dir.iterdir())
@@ -279,7 +318,7 @@ def main():
     for source in sources:
         name = source.name if counts[source.stem.casefold()] > 1 else source.stem
         try:
-            process(source, OUT / name, args.voice, args.speech_rate)
+            process(source, OUT / name, args.voice, args.speech_rate, args.style, args.temperature)
         except Exception as error:
             print(f"{source}: {type(error).__name__}: {error}", file=sys.stderr)
             failures += 1
