@@ -11,6 +11,9 @@ VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
 RATE = 24000
 FADE = RATE * 15 // 1000
+PADDING = RATE * 80 // 1000
+CROSSFADE = RATE * 40 // 1000
+ROOM_TONE_RMS = 10 ** (-65 / 20)
 
 
 def sentences(text):
@@ -59,14 +62,50 @@ def clean_audio(wav):
     if not wav.size or not np.isfinite(wav).all() or np.max(np.abs(wav)) < .001:
         raise ValueError("audio vide ou silencieux")
     active = np.flatnonzero(np.abs(wav) >= np.max(np.abs(wav)) * 10 ** (-35 / 20))
-    # Leave a short margin to avoid fading the initial consonant.
-    wav = wav[max(0, active[0]-FADE):active[-1]+1+FADE].copy()
+    # Keep a minimal breath padding around the detected speech.
+    wav = wav[max(0, active[0]-PADDING):active[-1]+1+PADDING].copy()
     if wav.size < RATE * .35:
         raise ValueError("audio inférieur à 0,35 s après nettoyage")
     ramp = np.linspace(0, 1, FADE, dtype=np.float32)
     wav[:FADE] *= ramp
     wav[-FADE:] *= ramp[::-1]
     return wav
+
+
+def room_tone(samples):
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    return rng.normal(0, ROOM_TONE_RMS, samples).astype(np.float32)
+
+
+def crossfade(left, right):
+    import numpy as np
+
+    size = min(CROSSFADE, len(left), len(right))
+    if not size:
+        return np.concatenate((left, right))
+    fade_out = np.linspace(1, 0, size, dtype=np.float32)
+    fade_in = np.linspace(0, 1, size, dtype=np.float32)
+    return np.concatenate((left[:-size],
+                           left[-size:] * fade_out + right[:size] * fade_in,
+                           right[size:]))
+
+
+def join_with_pause(left, right, pause):
+    import numpy as np
+
+    if not pause:
+        return crossfade(left, right)
+    tone = room_tone(pause)
+    size = min(CROSSFADE, len(left), len(right), len(tone) // 2)
+    if not size:
+        return np.concatenate((left, tone, right))
+    fade_out = np.linspace(1, 0, size, dtype=np.float32)
+    fade_in = np.linspace(0, 1, size, dtype=np.float32)
+    left_mix = left[-size:] * fade_out + tone[:size] * fade_in
+    right_mix = tone[-size:] * fade_out + right[:size] * fade_in
+    return np.concatenate((left[:-size], left_mix, tone[size:-size], right_mix, right[size:]))
 
 
 def check_duration(text, seconds, label="Audio final"):
@@ -88,7 +127,6 @@ def check_global_duration(text, seconds):
 
 def assemble(text, output, synthesize, speed=1.0, temperature=.7,
              comma_pause_ms=120, period_pause_ms=300):
-    import numpy as np
     import soundfile as sf
 
     if not 0 <= comma_pause_ms <= 800 or not 0 <= period_pause_ms <= 1500:
@@ -97,25 +135,28 @@ def assemble(text, output, synthesize, speed=1.0, temperature=.7,
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory)
         final = tmp / "joined.wav"
-        with sf.SoundFile(final, "w", RATE, 1, subtype="PCM_16") as out:
-            for i, sentence in enumerate(phrases, 1):
-                label = f"Bloc {i}/{len(phrases)}"
-                for attempt in range(3):
-                    temp = min(1., temperature + .15 * attempt)
-                    try:
-                        data = clean_audio(synthesize(sentence, temp))
-                        check_duration(sentence, len(data) * max(1., speed) / RATE, label)
-                        break
-                    except ValueError as exc:
-                        print(f"{label} · essai {attempt+1} à {temp:.2f} : {exc}", flush=True)
-                        if attempt == 2:
-                            raise ValueError(f"{label} invalide après 3 essais : {exc}") from exc
-                out.write(data)
-                pause = 0
-                if i < len(phrases):
-                    pause = period_pause_ms if sentence.endswith((".", "!", "?")) else comma_pause_ms
-                    out.write(np.zeros(RATE * pause // 1000, dtype="int16"))
-                print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons), pause {pause} ms", flush=True)
+        joined = None
+        for i, sentence in enumerate(phrases, 1):
+            label = f"Bloc {i}/{len(phrases)}"
+            for attempt in range(3):
+                temp = min(1., temperature + .15 * attempt)
+                try:
+                    data = clean_audio(synthesize(sentence, temp))
+                    check_duration(sentence, len(data) * max(1., speed) / RATE, label)
+                    break
+                except ValueError as exc:
+                    print(f"{label} · essai {attempt+1} à {temp:.2f} : {exc}", flush=True)
+                    if attempt == 2:
+                        raise ValueError(f"{label} invalide après 3 essais : {exc}") from exc
+            pause = 0
+            if i < len(phrases):
+                pause = period_pause_ms if sentence.endswith((".", "!", "?")) else comma_pause_ms
+            if joined is None:
+                joined = data
+            else:
+                joined = join_with_pause(joined, data, RATE * pause // 1000)
+            print(f"{label} : {len(data)/RATE:.2f} s ({len(data)} échantillons), pause {pause} ms", flush=True)
+        sf.write(final, joined, RATE, subtype="PCM_16")
         seconds = sf.info(final).duration
         check_global_duration(text, seconds)
         print(f"Total : {seconds:.2f} s", flush=True)
