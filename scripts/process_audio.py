@@ -13,6 +13,7 @@ import tempfile
 from urllib.request import Request
 
 from recipe import RECIPE, ROOT, local_open
+from tts_expressive import check_duration
 
 import numpy as np
 import soundfile as sf
@@ -224,6 +225,7 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
         raise ValueError("Empty translation")
     dest = work / "translated_speech_fr.wav"
     engine = engine_for(voice)
+    dest.unlink(missing_ok=True)
     if engine == "expressive":
         if not TTS_PYTHON.is_file():
             raise RuntimeError("Environnement venv_tts absent.")
@@ -236,12 +238,17 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
                  if p and not Path(p).is_relative_to(ROOT / "venv")]
         env["PATH"] = os.pathsep.join([str(TTS_PYTHON.parent), *paths])
         result = subprocess.run([
-            str(TTS_PYTHON), "-I", "-X", "utf8", str(ROOT / "scripts/tts_expressive.py"),
+            str(TTS_PYTHON), "-I", "-u", "-X", "utf8", str(ROOT / "scripts/tts_expressive.py"),
             "--voice", voice.split(":", 1)[1], "--style", style,
             "--temperature", str(temperature), "--speed", str(speed), "--output", str(dest.resolve())
         ], cwd=ROOT, env=env, input=text.encode("utf-8"), stderr=subprocess.PIPE)
         if result.returncode:
-            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-1400:])
+            dest.unlink(missing_ok=True)
+            lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
+            message = lines[-1] if lines else f"code {result.returncode}"
+            raise RuntimeError(f"Synthèse CosyVoice interrompue. {message}")
+        if not dest.is_file():
+            raise RuntimeError("CosyVoice n’a produit aucun fichier audio.")
     elif engine == "edge":
         import edge_tts
 
@@ -262,7 +269,14 @@ def synthesize(text, voice, speed, work, pitch=AUDIO.get("pitch_hz", 4),
         synthesize_kokoro(text, voice, speed, dest)
     info = sf.info(dest)
     if info.channels != 1 or info.samplerate != 24000 or not info.frames:
+        dest.unlink(missing_ok=True)
         raise ValueError("Invalid French WAV")
+    if engine == "expressive":
+        try:
+            check_duration(text, info.duration)
+        except ValueError:
+            dest.unlink(missing_ok=True)
+            raise
     print(f"{engine} / {voice}: {info.duration:.6f} s, {dest.stat().st_size} bytes")
 
 

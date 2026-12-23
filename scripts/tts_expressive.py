@@ -4,11 +4,72 @@ import os
 from pathlib import Path
 import re
 import sys
-import textwrap
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VOICES = ROOT / "assets/voices"
 STYLES = ("warm", "bright", "calm")
+RATE = 24000
+PAUSE = RATE // 5
+
+
+def sentences(text):
+    # Keep decimals and common French titles intact.
+    parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?])\s+", text.strip())
+    for i, part in enumerate(parts, 1):
+        if not re.search(r"\w", part):
+            raise ValueError(f"Phrase {i} vide ou sans mots.")
+    return parts
+
+
+def clauses(sentence):
+    # Long sentences can themselves exceed the model's usable window.
+    words = sentence.split()
+    while len(words) > 24:
+        cut = next((i for i in range(22, 8, -1) if words[i-1].endswith((",", ";", ":"))), 18)
+        yield " ".join(words[:cut])
+        words = words[cut:]
+    yield " ".join(words)
+
+
+def check_duration(text, seconds, label="Audio final"):
+    words = sum(bool(re.search(r"\w", w)) for w in text.split())
+    minimum = words * .35 * .70
+    if not words or seconds <= 0 or seconds < minimum:
+        raise ValueError(f"{label} probablement tronqué : {seconds:.2f} s pour {words} mots "
+                         f"(minimum {minimum:.2f} s). Relancez la synthèse.")
+
+
+def assemble(text, output, synthesize, speed=1.0):
+    import numpy as np
+    import soundfile as sf
+
+    phrases = sentences(text)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        tmp = Path(directory)
+        final = tmp / "joined.wav"
+        with sf.SoundFile(final, "w", RATE, 1, subtype="PCM_16") as out:
+            for i, sentence in enumerate(phrases, 1):
+                label = f"Phrase {i}/{len(phrases)}"
+                segment = tmp / f"phrase_{i:04d}.wav"
+                with sf.SoundFile(segment, "w", RATE, 1, subtype="PCM_16") as part:
+                    for clause in clauses(sentence):
+                        wav = synthesize(clause)
+                        if not wav.size or not np.isfinite(wav).all() or np.max(np.abs(wav)) < .001:
+                            raise ValueError(f"{label} vide ou silencieuse. Relancez la synthèse.")
+                        # Compare individual clauses at normal speed. The final
+                        # guard below always uses the actual exported duration.
+                        check_duration(clause, len(wav) * max(1., speed) / RATE, label)
+                        part.write(wav)
+                data, _ = sf.read(segment, dtype="int16")
+                if i > 1:
+                    out.write(np.zeros(PAUSE, dtype="int16"))
+                out.write(data)
+                print(f"{label} : {len(data)/RATE:.2f} s", flush=True)
+        seconds = sf.info(final).duration
+        check_duration(text, seconds)
+        print(f"Total : {seconds:.2f} s", flush=True)
+        final.replace(output)
 
 
 def main():
@@ -31,6 +92,10 @@ def main():
     if ref.parent != VOICES.resolve() or not ref.is_file():
         parser.error("Unknown voice reference")
 
+    if args.output.suffix.lower() != ".wav" or args.output.resolve().is_relative_to(VOICES.resolve()):
+        parser.error("Choose an output WAV outside assets/voices")
+    args.output.parent.mkdir(exist_ok=True, parents=True)
+    args.output.unlink(missing_ok=True)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", MODELSCOPE_OFFLINE="1")
     import torch
     import soundfile as sf
@@ -54,20 +119,12 @@ def main():
         return sampler(scores / args.temperature, *a, top_p=top_p, **kw)
 
     engine.model.llm.sampling = sample
-    parts = []
-    chunks = (part for line in re.split(r"(?<=[.!?])\s+", text)
-              for part in textwrap.wrap(line, width=280, break_on_hyphens=False))
-    groups = []
-    for sentence in chunks:
-        if groups and len(groups[-1]) + len(sentence) < 280:
-            groups[-1] += " " + sentence
-        else:
-            groups.append(sentence)
     # This checkpoint sometimes reads free-form style instructions aloud.
     # Use the actual reference transcript when present and never prepend directions.
     transcript = ref.with_suffix(".txt")
     prompt_text = transcript.read_text(encoding="utf-8").strip() if transcript.exists() else ""
-    for group in groups:
+    def synthesize(group):
+        parts = []
         if args.style == "bright":
             group = re.sub(r"(?<!\.)\.(?=\s|$)", " !", group)
         elif args.style == "calm":
@@ -79,12 +136,12 @@ def main():
             stream = engine.inference_cross_lingual(group, prompt, **options)
         for result in stream:
             parts.append(result["tts_speech"].detach().float().cpu().flatten())
-    wav = torch.cat(parts)
-    if not torch.isfinite(wav).all() or wav.abs().max() < .001:
-        raise RuntimeError("Invalid or silent synthesized audio")
-    wav = torchaudio.functional.resample(wav, engine.sample_rate, 24000)
-    args.output.parent.mkdir(exist_ok=True, parents=True)
-    sf.write(args.output, (wav / max(1., wav.abs().max().item() / .97)).numpy(), 24000, subtype="PCM_16")
+        if not parts or not any(p.numel() for p in parts):
+            return torch.empty(0).numpy()
+        wav = torchaudio.functional.resample(torch.cat(parts), engine.sample_rate, RATE)
+        return (wav / max(1., wav.abs().max().item() / .97)).numpy()
+
+    assemble(text, args.output, synthesize, args.speed)
 
 
 if __name__ == "__main__":

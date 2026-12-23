@@ -82,6 +82,16 @@ def preview(source):
     return str(target)
 
 
+def discard_preview(previous):
+    """Only remove the private studio WAV held in this session's server-side state."""
+    if not previous:
+        return
+    wav = Path(previous[-1]).resolve()
+    if (wav.parent.parent == STUDIO.resolve() and re.fullmatch(r"[a-f0-9]{32}", wav.parent.name)
+            and re.fullmatch(r"fr_(?:\d{8}_\d{6}_)?[a-f0-9]{32}\.wav", wav.name)):
+        wav.unlink(missing_ok=True)
+
+
 def speech(text, voice, speed, pitch, dynamic, style, temperature):
     if not text or not text.strip():
         raise gr.Error("Saisissez ou traduisez le texte français.")
@@ -91,7 +101,8 @@ def speech(text, voice, speed, pitch, dynamic, style, temperature):
     except (ValueError, RuntimeError) as exc:
         raise gr.Error(str(exc)) from exc
     wav = folder / "translated_speech_fr.wav"
-    path = str(wav.rename(folder / f"fr_{folder.name}.wav"))
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    path = str(wav.rename(folder / f"fr_{stamp}_{folder.name}.wav"))
     return path, (text.strip(), voice, speed, pitch, dynamic, style, temperature, path)
 
 
@@ -99,10 +110,12 @@ def voice_preview(path, voice):
     return gr.update(value=path, label=f"Voix française · {voice}")
 
 
-def refresh_voice(text, voice, speed, pitch, dynamic, style, temperature, progress=gr.Progress()):
+def refresh_voice(text, voice, speed, pitch, dynamic, style, temperature, previous, progress=gr.Progress()):
+    yield gr.update(value=None, label="Voix française"), None
+    discard_preview(previous)
     progress(0.1, desc=f"Synthèse · {voice}")
     path, state = speech(text, voice, speed, pitch, dynamic, style, temperature)
-    return voice_preview(path, voice), state
+    yield voice_preview(path, voice), state
 
 
 def translate(source, voice, speed, pitch, dynamic, style, temperature, progress=gr.Progress()):
@@ -294,6 +307,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
     yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
     key = (text.strip(), voice, speed, pitch, dynamic, style, temperature)
     if not state or state[:-1] != key or not Path(state[-1]).exists():
+        discard_preview(state)
         path, state = speech(*key)
         messages.append("Voix actualisée avec le texte affiché.")
     else:
@@ -458,8 +472,8 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
                               placeholder="Corrigez la traduction ou saisissez directement votre texte.")
             replay = gr.Button("Régénérer l’audio · sans retraduire")
             french = gr.Audio(label="Écouter la voix française", interactive=False)
-            voice.input(lambda v: (gr.update(value=None, label=f"À actualiser · {v}"), None),
-                        voice, [french, state], queue=False)
+            voice.input(lambda v: gr.update(value=None, label=f"À actualiser · {v}"),
+                        voice, french, queue=False)
         with gr.Column(min_width=320, elem_classes="panel"):
             gr.Markdown("## 02 &nbsp; Réglages du portrait")
             seconds = gr.Slider(2, 60, step=1, value=EXPORT["test_seconds"], label="Durée du rendu (secondes)",
@@ -496,7 +510,7 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
     photos.select(select_photo, outputs=[active, selected], queue=False)
     full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
     translate_btn.click(translate, [source, *vocal], [text, french, state], **shared)
-    replay.click(refresh_voice, [text, *vocal], [french, state], **shared)
+    replay.click(refresh_voice, [text, *vocal, state], [french, state], **shared)
     save.click(save_recipe, settings, saved)
     rendering = generate.click(render, [photos, active, text, state, *settings],
                    [logs, video, download, french, state, bar, stop_info, timing, timer],
