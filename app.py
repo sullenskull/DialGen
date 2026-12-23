@@ -14,7 +14,6 @@ from statistics import median
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,32 +103,6 @@ def speech(text, voice, speed, pitch, dynamic, style, temperature, comma_pause_m
     stamp = time.strftime("%Y%m%d_%H%M%S")
     path = str(wav.rename(folder / f"fr_{stamp}_{folder.name}.wav"))
     return path, (text.strip(), voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms, path)
-
-
-def import_reference(wav, transcript):
-    if not wav:
-        raise gr.Error("Ajoutez un WAV de référence.")
-    source = Path(wav)
-    if source.suffix.lower() != ".wav":
-        raise gr.Error("La voix de référence doit être un fichier WAV.")
-    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem).strip("_")
-    if not stem:
-        raise gr.Error("Nom de fichier WAV invalide.")
-    target = audio.VOICE_DIR / f"{stem}.wav"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
-    target_txt = target.with_suffix(".txt")
-    if transcript:
-        transcript_source = Path(transcript)
-        if transcript_source.suffix.lower() != ".txt":
-            raise gr.Error("La transcription doit être un fichier TXT.")
-        target_txt.write_text(transcript_source.read_text(encoding="utf-8").strip(),
-                             encoding="utf-8")
-    else:
-        target_txt.unlink(missing_ok=True)
-    value = f"expressive:{stem}"
-    choices = studio_choices() + [item for item in VOICES if not item[1].startswith("expressive:")]
-    return gr.update(choices=choices, value=value), f"Voix importée · {stem}"
 
 
 def voice_preview(path, voice):
@@ -314,7 +287,7 @@ def render(images, index, text, state, voice, speed, pitch, dynamic, style, temp
             yield (*row, clock.display(), gr.Timer(1, active=True) if first else gr.skip())
             first = False
         final = "✅ Terminé" if clock.phase == "export" else "Arrêté"
-        yield (*([gr.skip()] * 7), clock.display(final), gr.Timer(1, active=False))
+        yield (*([gr.skip()] * 6), clock.display(final), gr.Timer(1, active=False))
     finally:
         clocks.pop(session, None)
         active_stops.pop(session, None)
@@ -331,7 +304,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
     photo = Path(images[index][0])
     messages = [f"Portrait {index + 1} · {preset} · 25 i/s"]
     progress(0.02, desc="Préparation de la voix")
-    yield messages[0], None, None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
+    yield messages[0], None, gr.skip(), state, meter(2, "Préparation de la voix"), ""
     key = (text.strip(), voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms)
     if not state or tuple(state[:-1]) != key or not Path(state[-1]).exists():
         discard_preview(state)
@@ -344,7 +317,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
     messages.append(f"Coupe vidéo · {frames} images ({frames/25:.2f} s) · son conservé dès 00:00")
     common = ["--preset", preset, "--audio", wav, "--preroll-frames", frames]
     if partial.with_suffix(".stop").exists():
-        yield messages[0], None, None, voice_preview(path, voice), state, meter(2, "Arrêté avant animation"), ""
+        yield messages[0], None, voice_preview(path, voice), state, meter(2, "Arrêté avant animation"), ""
         return
     with wave.open(str(wav)) as src:
         count = math.ceil(src.getnframes() * 25 / src.getframerate()) + frames
@@ -373,7 +346,7 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
             clock.begin("export")
         progress(fraction, desc=label)
         messages.append(label)
-        yield "\n".join(messages[-10:]), None, None, voice_preview(path, voice), state, meter(round(fraction*100), label), ""
+        yield "\n".join(messages[-10:]), None, voice_preview(path, voice), state, meter(round(fraction*100), label), ""
         stopped = False
         for line in run_script(script, args):
             messages.append(line)
@@ -413,16 +386,16 @@ def render_job(images, index, text, state, voice, speed, pitch, dynamic, style, 
             progress(fraction, desc=label)
             if clock.phase == "animation":
                 animation_end = time.monotonic()
-            yield ("\n".join(messages[-10:]), gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+            yield ("\n".join(messages[-10:]), gr.skip(), gr.skip(), gr.skip(),
                    meter(round(fraction*100), label), gr.skip())
         if stopped:
             result = str(partial) if partial.exists() else None
             info = "Extrait disponible en résolution native" if result else "Aucune image décodée après la coupe"
-            yield "\n".join(messages[-10:]), result, result, voice_preview(path, voice), state, meter(round(fraction*100), "Arrêté"), info
+            yield "\n".join(messages[-10:]), result, voice_preview(path, voice), state, meter(round(fraction*100), "Arrêté"), info
             return
     result = str(OUT / filename)
     progress(1, desc="Export terminé")
-    yield "\n".join(messages[-9:] + [filename]), result, result, voice_preview(path, voice), state, meter(100, "Terminé"), ""
+    yield "\n".join(messages[-9:] + [filename]), result, voice_preview(path, voice), state, meter(100, "Terminé"), ""
 
 
 def select_photo(evt: gr.SelectData):
@@ -463,19 +436,6 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             selected = gr.Markdown("La première photo est utilisée par défaut.")
             voice = gr.Dropdown(VOICES, value=initial_voice, label="Voix française",
                                 filterable=False, info=voice_info)
-            def refresh_references(current):
-                choices = studio_choices() + [item for item in VOICES if not item[1].startswith("expressive:")]
-                selected = current if any(v == current for _, v in choices) else choices[0][1]
-                return gr.update(choices=choices, value=selected)
-
-            rescan = gr.Button("Actualiser les références WAV", size="sm")
-            rescan.click(refresh_references, voice, voice, queue=False)
-            reference = gr.File(label="Importer ma voix de référence (.wav)",
-                                file_types=[".wav"])
-            reference_text = gr.File(label="Transcription optionnelle (.txt)",
-                                     file_types=[".txt"])
-            import_reference_btn = gr.Button("Importer et sélectionner cette voix", size="sm")
-            import_status = gr.Markdown()
             studio = initial_voice.startswith("expressive:")
             low, high = (.85, 1.25) if studio else (.8, 1.3)
             speed = gr.Slider(low, high, value=min(high, max(low, sound["speech_rate"])),
@@ -543,7 +503,6 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
             gr.Markdown("Progression estimée. Extrait avec son disponible après la première séquence décodée, avant agrandissement.")
             logs = gr.Textbox(label="Journal en direct", lines=7, interactive=False, elem_id="journal")
             video = gr.Video(label="Vidéo finale ou extrait", interactive=False, height=520, elem_id="screen")
-            download = gr.DownloadButton("Télécharger le MP4", value=None)
     vocal = [voice, speed, pitch, dynamic, style, temperature, comma_pause_ms, period_pause_ms]
     settings = [*vocal, seconds, full, preset, lip, motion, cfg, trim, positive, negative]
     source.change(lambda f: (preview(f), "", None, None), source, [original, text, french, state])
@@ -551,12 +510,10 @@ with gr.Blocks(title="DialGen · Studio local", analytics_enabled=False, fill_wi
     photos.select(select_photo, outputs=[active, selected], queue=False)
     full.change(lambda enabled: gr.update(interactive=not enabled), full, seconds, queue=False)
     translate_btn.click(translate, [source, *vocal], [text, french, state], **shared)
-    import_reference_btn.click(import_reference, [reference, reference_text],
-                               [voice, import_status], queue=False)
     replay.click(refresh_voice, [text, *vocal, state], [french, state], **shared)
     save.click(save_recipe, settings, saved)
     rendering = generate.click(render, [photos, active, text, state, *settings],
-                   [logs, video, download, french, state, bar, stop_info, timing, timer],
+                   [logs, video, french, state, bar, stop_info, timing, timer],
                    show_progress="hidden", **shared)
     rendering.failure(lambda: (gr.Timer(1, active=False), "Rendu interrompu sur erreur"),
                       outputs=[timer, timing], queue=False)
