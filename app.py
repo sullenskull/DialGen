@@ -1,4 +1,12 @@
 """DialGen local portrait studio. Importing the module never starts a job."""
+import warnings
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+from starlette.exceptions import StarletteDeprecationWarning
+
+warnings.filterwarnings("ignore", category=StarletteDeprecationWarning)
+
 import json
 import os
 from pathlib import Path

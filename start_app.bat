@@ -6,7 +6,7 @@ set "PYTHONUTF8=1"
 set "GRADIO_ANALYTICS_ENABLED=False"
 set "HF_HUB_OFFLINE=1"
 echo DialGen - ComfyUI 127.0.0.1:8188 / Studio http://127.0.0.1:7860
-python -Bu app.py
+python -Bu -W ignore::DeprecationWarning app.py
 if errorlevel 1 goto :failed
 exit /b 0
 :failed
