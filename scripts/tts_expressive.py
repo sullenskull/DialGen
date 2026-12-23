@@ -19,10 +19,12 @@ ROOM_TONE_RMS = 10 ** (-65 / 20)
 def sentences(text):
     # Keep decimals and common French titles intact.
     parts = re.split(r"(?<!\bM\.)(?<!\bMme\.)(?<!\bDr\.)(?<=[.!?])(?:\s+|(?=[^\W\d_]))", text.strip())
-    for i, part in enumerate(parts, 1):
-        if not re.search(r"\w", part):
-            raise ValueError(f"Phrase {i} vide ou sans mots.")
-    return parts
+    filtered = []
+    for segment in parts:
+        if not re.search(r"[A-Za-zÀ-ÿ0-9]", segment):
+            continue
+        filtered.append(segment)
+    return filtered
 
 
 def blocks(text):
