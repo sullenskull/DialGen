@@ -224,7 +224,9 @@ def wait_for_job(job, stop, work):
     saved = 0
     while True:
         if stop and stop.exists() and not cancelling:
-            api(f"/jobs/{job}/cancel", {})
+            result = api(f"/jobs/{job}/cancel", {})
+            if not result.get("cancelled"):
+                api("/interrupt", {"prompt_id": job})
             cancelling = True
         if cancelling:
             queue = api("/queue")
@@ -306,7 +308,9 @@ def animate(graph, work, reference, audio, count, fps, stop=None):
     # sampler and cached tensors before submitting any RealESRGAN batches.
     try:
         submit(stage, stop, work)
-    finally:
+    except Stopped:
+        raise
+    else:
         try:
             api("/free", {"unload_models": True, "free_memory": True})
             print("InfiniteTalk: libération des modèles demandée à ComfyUI")
@@ -393,6 +397,8 @@ def main():
     fps = args.fps
     audio = audio_source(args.audio)
     count = math.ceil(duration(audio) * fps) + args.preroll_frames
+    if count <= args.preroll_frames:
+        parser.error("Trim start leaves no usable video frame")
     analysis = analysis_audio(audio, count, fps, args.preroll_frames)
     reference = prepare(args.preset, args.image)
     graph = json.loads(GRAPH.read_text(encoding="utf-8"))

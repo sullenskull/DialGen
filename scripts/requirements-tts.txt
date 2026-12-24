@@ -92,8 +92,8 @@ sympy==1.14.0
 threadpoolctl==3.8.0
 tiktoken==0.14.0
 tokenizers==0.19.1
-torch==2.11.0+cu128
-torchaudio==2.11.0+cu128
+torch==2.11.0+cu130
+torchaudio==2.11.0+cu130
 torchmetrics==1.9.0
 tqdm==4.70.2
 transformers==4.40.1

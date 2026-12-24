@@ -17,7 +17,7 @@ Depuis la racine de DialGen, utilisez uniquement le Python de venv_tts pour
 les dépendances de [CosyVoice2-EU](https://huggingface.co/hi-paris/CosyVoice2-0.5B-EU).
 
     py -3.11 -m venv venv_tts
-    .\venv_tts\Scripts\python.exe -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu128 -r scripts/requirements-tts.txt
+    .\venv_tts\Scripts\python.exe -m pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cu130 -r scripts/requirements-tts.txt
     .\venv_tts\Scripts\python.exe scripts/setup_tts.py
     .\venv_tts\Scripts\python.exe scripts/tts_expressive.py --text "Bonjour, comment allez-vous ?" --output output/bonjour.wav
 
