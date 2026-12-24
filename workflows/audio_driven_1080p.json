@@ -31,7 +31,7 @@
     "model": "Wan2_1-InfiniTetalk-Single_fp16.safetensors"
   }},
   "11": {"class_type": "WanVideoBlockSwap", "inputs": {
-    "blocks_to_swap": 20, "offload_img_emb": false, "offload_txt_emb": false,
+    "blocks_to_swap": 19, "offload_img_emb": false, "offload_txt_emb": false,
     "use_non_blocking": true, "prefetch_blocks": 1, "vace_blocks_to_swap": 0
   }},
   "12": {"class_type": "WanVideoLoraSelect", "inputs": {
